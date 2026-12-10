@@ -1,7 +1,7 @@
 @echo off
 setlocal
 cd /d "%~dp0"
-title Shopee Flash Sale Assistant (Rust + Python + scrcpy)
+title Shopee Flash Sale Assistant (Auto Beli)
 
 if not exist "rust-executor\target\release\rust-executor.exe" (
     echo [!] rust-executor.exe belum dikompilasi.
@@ -21,14 +21,8 @@ if not exist ".venv\Scripts\python.exe" (
     exit /b 1
 )
 
-echo Menyalakan layanan eksekusi lokal Rust (127.0.0.1:47891)...
-start "Rust Executor (Shopee Assistant)" /MIN "%~dp0rust-executor\target\release\rust-executor.exe"
-
-timeout /t 1 /nobreak >nul
-
-echo Membuka Shopee Flash Sale Assistant (PySide6 + scrcpy)...
+rem The GUI starts rust-executor itself (free localhost port + random auth token)
+rem and stops it again when the window closes.
+echo Membuka Shopee Flash Sale Assistant...
 "%~dp0.venv\Scripts\python.exe" -m app.main
-
-echo Menutup layanan lokal Rust...
-taskkill /FI "WINDOWTITLE eq Rust Executor (Shopee Assistant)" /T /F >nul 2>&1
 endlocal

@@ -71,6 +71,20 @@ if (-not $hasTesseract) {
     Write-Host "[1/4] Tesseract OCR sudah terpasang." -ForegroundColor Green
 }
 
+# Indonesian language data improves OCR of Shopee button text (optional; needs admin for Program Files)
+$tessData = "C:\Program Files\Tesseract-OCR\tessdata"
+$indData = Join-Path $tessData "ind.traineddata"
+if ((Test-Path $tessData) -and -not (Test-Path $indData)) {
+    Write-Host "[1/4] Mengunduh data bahasa Indonesia untuk Tesseract (ind.traineddata)..." -ForegroundColor Yellow
+    try {
+        [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+        Invoke-WebRequest -Uri "https://github.com/tesseract-ocr/tessdata_fast/raw/main/ind.traineddata" -OutFile $indData -UseBasicParsing
+        Write-Host "      ind.traineddata terpasang." -ForegroundColor Green
+    } catch {
+        Write-Host "      Lewati (butuh hak Administrator). OCR tetap jalan dengan bahasa Inggris." -ForegroundColor DarkYellow
+    }
+}
+
 # 2. Check / install Rust toolchain (rustup + cargo) and compile rust-executor.exe
 Write-Host ""
 Write-Host "[2/4] Memeriksa Rust (cargo dan rustup) untuk mengompilasi rust-executor.exe..." -ForegroundColor Cyan
@@ -194,4 +208,4 @@ if ($LASTEXITCODE -ne 0) {
 Write-Host ""
 Write-Host "=== INSTALASI SELESAI ===" -ForegroundColor Green
 Write-Host "1. Hubungkan HP Android via kabel USB (USB Debugging aktif)."
-Write-Host "2. Klik ganda run-assistant.bat untuk menjalankan Rust Executor + GUI + scrcpy + OCR."
+Write-Host "2. Klik ganda run-assistant.bat (GUI otomatis menyalakan rust-executor)."

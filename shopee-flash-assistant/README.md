@@ -1,21 +1,37 @@
-# Shopee Flash Sale Assistant (Windows 10/11 — Python 3.11-3.14 + Tesseract OCR + Rust + ADB + scrcpy)
+# Shopee Flash Sale Assistant — Auto Beli (Windows 10/11 — Python + Tesseract OCR + Rust + ADB + scrcpy)
 
-Aplikasi desktop Windows asli berbasis **Python 3.11–3.14 (PySide6)**, **Hybrid OCR (Android UI Text Tree + Tesseract OCR)** untuk pemindaian tulisan layar dinamis tanpa koordinat tetap, **Rust** (`rust-executor/`), **Android ADB**, dan **Genymobile `scrcpy`** (https://github.com/genymobile/scrcpy).
+Aplikasi desktop Windows (**PySide6**) yang membeli produk flash sale Shopee secara otomatis di HP Android lewat **ADB**. Bot membaca layar memakai **Android UI Text Tree + Tesseract OCR**, dan mengirim ketukan lewat layanan **Rust** (`rust-executor/`). Layar HP ditampilkan di PC dengan **scrcpy**.
 
-## Alur Kerja Cepat di Windows (1-Klik)
-1. Ekstrak file ZIP ini ke folder lokal (contoh: `C:\shopee-flash-assistant`).
-2. **Klik ganda `install-windows.bat`** — installer otomatis:
-   - Memasang `scrcpy`, `adb`, dan **Tesseract OCR (`UB-Mannheim.TesseractOCR`)** jika belum tersedia,
-   - Memasang Rust (`rustup` + `cargo`) dan mengompilasi `rust-executor\target\release\rust-executor.exe` (otomatis memakai toolchain `stable-x86_64-pc-windows-gnu` sehingga **tidak butuh Visual Studio Build Tools**),
-   - Menyiapkan virtual environment Python + `PySide6` + `Pillow` + `pytesseract` (kompatibel penuh hingga **Python 3.14**) dan menjalankan pengujian keamanan & OCR.
-3. Hubungkan ponsel Android dengan **USB Debugging** aktif & setujui dialog otorisasi di HP.
-4. **Klik ganda `run-assistant.bat`**.
-5. Klik **Buka Flash Sale Shopee** (`https://shopee.co.id/flash_sale`) atau tempel tautan produk Shopee -> klik **2. Buka Link + Mirror scrcpy** untuk membuka halaman di HP sekaligus menampilkan layar Android di Windows via `scrcpy`.
-6. Isi **Teks Target OCR** (contoh bawaan: `Beli Dengan Voucher, Beli Sekarang, Checkout`, atau nama produk di halaman Flash Sale). Klik **3. Pindai Teks OCR** untuk melihat posisi tulisan yang ditemukan secara dinamis di posisi gulir mana pun.
-7. Klik **4. Siagakan Sesi (Arm)** di halaman pembelian, lalu saat siap tekan **5. Klik Target via OCR (Rust -> ADB)** untuk mengetuk tombol sesuai tulisan yang terdeteksi. Konfirmasi pesanan akhir, pembayaran, atau CAPTCHA/antrean selalu berhenti aman dan diselesaikan manual oleh Anda di jendela `scrcpy`.
+**Otomatis penuh sampai pesanan dibuat:** halaman produk → *Beli Sekarang / Beli Dengan Voucher* → pilih variasi → *Beli Sekarang* → checkout → cek batas harga → **Buat Pesanan**.
 
-## Batasan Keamanan & Kepatuhan
-- Tidak pernah menyimpan kata sandi, OTP, cookie, atau kredensial pembayaran.
-- Tidak melewati/membypass CAPTCHA, slider verifikasi, atau antrean virtual (jika OCR mendeteksi tantangan tersebut, otomasi otomatis berhenti aman).
-- Tombol konfirmasi pembayaran akhir (`Buat Pesanan` / `Bayar Sekarang`) diblokir dari klik otomatis agar keputusan pembayaran selalu dilakukan langsung oleh pengguna.
-- Hanya menerima tautan resmi `https://` milik domain Shopee dan 5 aksi allowlist di layanan Rust.
+**Manual hanya untuk CAPTCHA/slider.** Saat CAPTCHA muncul, bot berbunyi, berhenti mengetuk, dan menunggu. Setelah Anda menggeser CAPTCHA di HP atau jendela scrcpy, bot melanjutkan sendiri.
+
+## Cara Pakai
+1. Klik ganda **`install-windows.bat`**. Installer memasang scrcpy, adb, Tesseract (dan data bahasa Indonesia), Rust, dan Python. Setelah itu installer mengompilasi `rust-executor.exe` dan menjalankan tes.
+2. Hubungkan HP dengan **USB Debugging** aktif, lalu setujui dialog otorisasi di HP.
+3. Klik ganda **`run-assistant.bat`**. GUI akan menyalakan `rust-executor` sendiri di port acak dengan token acak.
+4. Tempel **tautan produk** Shopee, lalu klik **2. Buka Link + Mirror scrcpy**.
+5. Isi pengaturan:
+   - **Variasi** (opsional): tulis persis seperti di Shopee, misal `Hitam, XL`.
+   - **Jam mulai flash sale**: `HH:MM:SS`. Kosongkan untuk langsung mulai.
+   - **Batas total harga (Rp)**: sangat disarankan. Jika *Total Pembayaran* lebih mahal (misalnya harga flash sale belum aktif), bot menekan BACK dan mencoba lagi. Bot tidak pernah membuat pesanan di atas batas ini.
+   - **Mode uji**: bot menjalankan semua langkah tapi berhenti tepat sebelum *Buat Pesanan*. Coba ini dulu.
+6. Klik **3. Tes Baca Layar** untuk memastikan tombol terbaca, lalu **4. MULAI AUTO BELI**.
+
+Sebelum jam mulai, bot membaca layar beberapa kali untuk mengingat posisi tombol *Beli*. Tepat pada jam mulai, bot langsung mengetuk posisi itu tanpa perlu membaca layar lagi.
+
+## PIN & Pembayaran
+Bot **tidak pernah menyimpan atau mengetik PIN ShopeePay**, kata sandi, atau OTP. Jika setelah *Buat Pesanan* muncul layar PIN, bot berhenti dan berbunyi, lalu Anda memasukkan PIN sendiri. Dengan **Virtual Account / Transfer Bank / COD**, pesanan sudah terkunci setelah *Buat Pesanan* dan pembayaran bisa dilakukan setelahnya.
+
+## Kecepatan
+- **Tap**: lewat satu `adb shell` yang tetap terbuka. Tidak ada lagi proses `adb.exe` baru dan cek `adb devices` di setiap tap.
+- **Baca layar**: mode `auto` memakai UI tree. Jika UI tree gagal 2x (biasanya karena countdown flash sale), bot beralih ke screenshot RAW + Tesseract.
+- **Tesseract**:
+  - membaca gambar setengah resolusi;
+  - memakai `--psm 11` dan bahasa `ind+eng`;
+  - memakai grayscale kanal-minimum, sehingga tulisan putih di tombol oranye Shopee terbaca.
+- Pengaturan lanjutan ada di `config/app.toml` (salin dari `config/app.example.toml`).
+
+## Catatan
+- Kata kunci layar (CAPTCHA, checkout, stok habis, dll.) ada di bagian atas `app/ocr_scanner.py`. Sesuaikan di sana jika Shopee mengubah tulisannya.
+- Memakai bot dapat melanggar ketentuan Shopee dan berisiko akun dibatasi. Gunakan dengan tanggung jawab sendiri.

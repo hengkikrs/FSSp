@@ -2,12 +2,16 @@ use serde::{Deserialize, Serialize};
 
 pub const PROTOCOL_VERSION: u8 = 1;
 
-pub const ALLOWLISTED_ACTIONS: [&str; 5] = [
+/// Largest screen coordinate accepted for a tap (covers 4K/tablet screens).
+pub const MAX_TAP_COORD: u32 = 10_000;
+
+pub const ALLOWLISTED_ACTIONS: [&str; 6] = [
     "check_device",
     "get_device_info",
     "validate_session",
     "open_shopee_url",
     "dispatch_user_approved_action",
+    "press_back",
 ];
 
 pub const ALLOWED_SHOPEE_HOSTS: [&str; 10] = [
@@ -38,6 +42,8 @@ pub struct IpcRequest {
     pub tap_x: Option<u32>,
     #[serde(default)]
     pub tap_y: Option<u32>,
+    #[serde(default)]
+    pub auth_token: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -89,17 +95,26 @@ pub fn validate_shopee_url(raw: &str) -> Result<String, (String, String)> {
     if !ALLOWED_SHOPEE_HOSTS.contains(&host.as_str()) {
         return Err((
             "UNALLOWED_SHOPEE_HOST".to_string(),
-            format!(
-                "Host '{}' is not in the allowed Shopee domain list",
-                host
-            ),
+            format!("Host '{}' is not in the allowed Shopee domain list", host),
         ));
     }
 
     Ok(trimmed.to_string())
 }
 
-pub fn validate_request(req: &IpcRequest) -> Result<(), (String, String)> {
+/// Constant-time-ish comparison so the token cannot be probed byte by byte.
+fn tokens_match(expected: &str, given: &str) -> bool {
+    if expected.len() != given.len() {
+        return false;
+    }
+    expected
+        .bytes()
+        .zip(given.bytes())
+        .fold(0u8, |acc, (a, b)| acc | (a ^ b))
+        == 0
+}
+
+pub fn validate_request(req: &IpcRequest, expected_token: Option<&str>) -> Result<(), (String, String)> {
     if req.protocol_version != PROTOCOL_VERSION {
         return Err((
             "UNSUPPORTED_PROTOCOL_VERSION".to_string(),
@@ -108,6 +123,16 @@ pub fn validate_request(req: &IpcRequest) -> Result<(), (String, String)> {
                 req.protocol_version, PROTOCOL_VERSION
             ),
         ));
+    }
+
+    if let Some(expected) = expected_token {
+        let given = req.auth_token.as_deref().unwrap_or("");
+        if !tokens_match(expected, given) {
+            return Err((
+                "UNAUTHORIZED".to_string(),
+                "Missing or invalid auth_token".to_string(),
+            ));
+        }
     }
 
     if req.request_id.trim().is_empty() || req.request_id.len() > 64 {
@@ -153,11 +178,24 @@ pub fn validate_request(req: &IpcRequest) -> Result<(), (String, String)> {
         validate_shopee_url(url)?;
     }
 
-    if req.action == "dispatch_user_approved_action" && !req.user_triggered {
+    let is_input_action = matches!(
+        req.action.as_str(),
+        "dispatch_user_approved_action" | "press_back"
+    );
+    if is_input_action && !req.user_triggered {
         return Err((
             "REQUIRES_EXPLICIT_USER_TRIGGER".to_string(),
-            "dispatch_user_approved_action requires user_triggered=true".to_string(),
+            format!("{} requires user_triggered=true", req.action),
         ));
+    }
+
+    for coord in [req.tap_x, req.tap_y].into_iter().flatten() {
+        if coord > MAX_TAP_COORD {
+            return Err((
+                "TAP_OUT_OF_RANGE".to_string(),
+                format!("Tap coordinate {} exceeds {}", coord, MAX_TAP_COORD),
+            ));
+        }
     }
 
     Ok(())
@@ -178,14 +216,15 @@ mod tests {
             shopee_url: None,
             tap_x: None,
             tap_y: None,
+            auth_token: None,
         }
     }
 
     #[test]
     fn rejects_unknown_or_forbidden_actions() {
-        assert!(validate_request(&sample_req("shell_exec")).is_err());
-        assert!(validate_request(&sample_req("bypass_captcha")).is_err());
-        assert!(validate_request(&sample_req("auto_pay")).is_err());
+        assert!(validate_request(&sample_req("shell_exec"), None).is_err());
+        assert!(validate_request(&sample_req("bypass_captcha"), None).is_err());
+        assert!(validate_request(&sample_req("type_pin"), None).is_err());
     }
 
     #[test]
@@ -198,10 +237,31 @@ mod tests {
     }
 
     #[test]
-    fn requires_user_trigger_for_dispatch() {
+    fn requires_user_trigger_for_input_actions() {
+        for action in ["dispatch_user_approved_action", "press_back"] {
+            let mut req = sample_req(action);
+            assert!(validate_request(&req, None).is_err());
+            req.user_triggered = true;
+            assert!(validate_request(&req, None).is_ok());
+        }
+    }
+
+    #[test]
+    fn rejects_out_of_range_taps() {
         let mut req = sample_req("dispatch_user_approved_action");
-        assert!(validate_request(&req).is_err());
         req.user_triggered = true;
-        assert!(validate_request(&req).is_ok());
+        req.tap_x = Some(540);
+        req.tap_y = Some(MAX_TAP_COORD + 1);
+        assert!(validate_request(&req, None).is_err());
+    }
+
+    #[test]
+    fn enforces_auth_token_when_configured() {
+        let mut req = sample_req("check_device");
+        assert!(validate_request(&req, Some("s3cret")).is_err());
+        req.auth_token = Some("wrong!".to_string());
+        assert!(validate_request(&req, Some("s3cret")).is_err());
+        req.auth_token = Some("s3cret".to_string());
+        assert!(validate_request(&req, Some("s3cret")).is_ok());
     }
 }

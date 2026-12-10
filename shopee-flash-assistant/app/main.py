@@ -1,32 +1,81 @@
 from __future__ import annotations
+
+import shutil
 import sys
+import threading
+from pathlib import Path
+from typing import Any, Optional
 
 from app.audit_log import AuditLogger
+from app.auto_runner import AutoBuyConfig, AutoBuyRunner, RunResult, RunStatus
+from app.device_io import AdbDeviceIO
 from app.device_manager import AdbNotFoundError, DeviceManager
 from app.ocr_scanner import (
-    DEFAULT_TARGET_LABELS,
+    DEFAULT_BUY_LABELS,
+    DEFAULT_PLACE_ORDER_LABELS,
     OcrNotAvailableError,
     ScreenOcrScanner,
+    find_best_box,
+    match_target_box,
     parse_target_labels,
 )
-from app.rust_client import RustIpcClient
+from app.rust_client import RustExecutorProcess, RustIpcClient, find_executor_binary
 from app.scrcpy_manager import ScrcpyManager, ScrcpyNotFoundError
-from app.session_manager import SaleSession, validate_shopee_url
+from app.session_manager import (
+    SaleSession,
+    parse_rupiah_input,
+    parse_start_time,
+    validate_shopee_url,
+)
 from app.state import AssistantState
 
 SHOPEE_FLASH_SALE_URL = "https://shopee.co.id/flash_sale"
+BASE_DIR = Path(__file__).resolve().parent.parent
+
+
+def load_config() -> dict[str, Any]:
+    """Reads config/app.toml (falls back to app.example.toml)."""
+    import tomllib
+
+    for name in ("app.toml", "app.example.toml"):
+        path = BASE_DIR / "config" / name
+        if path.is_file():
+            try:
+                with path.open("rb") as fh:
+                    return tomllib.load(fh)
+            except (OSError, tomllib.TOMLDecodeError):
+                return {}
+    return {}
+
+
+def play_alert_sound() -> None:
+    if sys.platform == "win32":
+        try:
+            import winsound
+
+            for _ in range(3):
+                winsound.Beep(1800, 250)
+            return
+        except Exception:
+            pass
+    print("\a", end="", flush=True)
 
 
 def main() -> int:
     try:
+        from PySide6.QtCore import QObject, Signal
         from PySide6.QtWidgets import (
             QApplication,
+            QCheckBox,
             QComboBox,
+            QFormLayout,
+            QGroupBox,
             QHBoxLayout,
             QLabel,
             QLineEdit,
             QMainWindow,
             QPushButton,
+            QSpinBox,
             QTextEdit,
             QVBoxLayout,
             QWidget,
@@ -38,83 +87,147 @@ def main() -> int:
         )
         return 1
 
+    class Bridge(QObject):
+        log = Signal(str, str)
+        alert = Signal(str)
+        finished = Signal(object)
+
+    cfg = load_config()
+    adb_cfg = cfg.get("adb", {})
+    screen_cfg = cfg.get("screen", {})
+    buy_cfg = cfg.get("auto_buy", {})
+
     app = QApplication(sys.argv)
     window = QMainWindow()
-    window.setWindowTitle("Shopee Flash Sale Assistant - Python + Tesseract OCR + Rust + scrcpy")
-    window.resize(960, 720)
+    window.setWindowTitle("Shopee Flash Sale Assistant - Auto Beli (Rust + ADB + OCR + scrcpy)")
+    window.resize(980, 820)
 
-    dm = DeviceManager()
-    ipc = RustIpcClient()
+    adb_exe = adb_cfg.get("executable", "adb")
+    dm = DeviceManager(adb_exe)
     scrcpy = ScrcpyManager()
-    ocr = ScreenOcrScanner()
-    audit = AuditLogger()
-    state = AssistantState.DISCONNECTED
-    session = SaleSession(
-        session_id="session-0001",
-        session_name="Flash Sale",
-        product_note="Produk target",
+    scanner = ScreenOcrScanner(
+        adb_exe,
+        mode=str(screen_cfg.get("mode", "auto")),
+        ocr_scale=float(screen_cfg.get("ocr_scale", 0.5)),
     )
+    audit = AuditLogger(str(BASE_DIR / "logs" / "audit.jsonl"))
+    bridge = Bridge()
+    session = SaleSession(session_id="session-0001")
+    state = AssistantState.DISCONNECTED
+    stop_event = threading.Event()
+    worker: Optional[threading.Thread] = None
 
+    # --- rust-executor child process (random port + auth token) ---
+    executor: Optional[RustExecutorProcess] = None
+    ipc: Optional[RustIpcClient] = None
+    startup_error = ""
+    binary = find_executor_binary(BASE_DIR)
+    if binary is None:
+        startup_error = "rust-executor belum dikompilasi. Jalankan install-windows.bat."
+    else:
+        try:
+            executor = RustExecutorProcess(binary, shutil.which(adb_exe) or adb_exe)
+            executor.start()
+            ipc = executor.client()
+        except Exception as exc:
+            startup_error = f"Gagal menjalankan rust-executor: {exc}"
+
+    # --- widgets ---
     root = QWidget()
     layout = QVBoxLayout(root)
-
-    status_label = QLabel(f"Status: {state.value} | scrcpy: OFF | OCR: SIAP | Order Confirmed: UNCONFIRMED")
+    status_label = QLabel()
+    status_label.setStyleSheet("font-weight: bold; padding: 4px;")
     device_combo = QComboBox()
 
     shopee_url_input = QLineEdit(SHOPEE_FLASH_SALE_URL)
-    shopee_url_input.setPlaceholderText(
-        "Tempel tautan Flash Sale atau produk Shopee (contoh: https://shopee.co.id/flash_sale atau https://shopee.co.id/...)"
-    )
+    shopee_url_input.setPlaceholderText("Tempel tautan PRODUK Shopee (https://shopee.co.id/...)")
+    buy_labels_input = QLineEdit(", ".join(buy_cfg.get("buy_labels", DEFAULT_BUY_LABELS)))
+    variant_input = QLineEdit(", ".join(buy_cfg.get("variant_labels", [])))
+    variant_input.setPlaceholderText("Opsional, persis seperti tulisan di Shopee, misal: Hitam, XL")
+    start_time_input = QLineEdit("")
+    start_time_input.setPlaceholderText("HH:MM:SS jam flash sale (kosong = mulai sekarang), misal 12:00:00")
+    max_price_input = QLineEdit(str(buy_cfg.get("max_total_price", "") or ""))
+    max_price_input.setPlaceholderText("Batas Total Pembayaran Rp (kosong = tanpa batas), misal 150000")
+    early_ms_spin = QSpinBox()
+    early_ms_spin.setRange(0, 3000)
+    early_ms_spin.setSuffix(" ms")
+    early_ms_spin.setValue(int(buy_cfg.get("early_ms", 0)))
+    runtime_spin = QSpinBox()
+    runtime_spin.setRange(10, 3600)
+    runtime_spin.setSuffix(" detik")
+    runtime_spin.setValue(int(buy_cfg.get("max_runtime_s", 180)))
+    auto_order_check = QCheckBox("Tekan 'Buat Pesanan' otomatis")
+    auto_order_check.setChecked(bool(buy_cfg.get("auto_place_order", True)))
+    refresh_check = QCheckBox("Muat ulang produk tepat saat mulai")
+    refresh_check.setChecked(bool(buy_cfg.get("refresh_on_start", False)))
+    soldout_check = QCheckBox("Berhenti jika stok habis")
+    soldout_check.setChecked(bool(buy_cfg.get("stop_on_sold_out", True)))
+    dry_run_check = QCheckBox("Mode uji (berhenti sebelum Buat Pesanan)")
+    dry_run_check.setChecked(bool(buy_cfg.get("dry_run", False)))
 
-    ocr_target_input = QLineEdit(", ".join(DEFAULT_TARGET_LABELS))
-    ocr_target_input.setPlaceholderText(
-        "Teks tombol/produk target OCR (dipisah koma, misal: Beli Dengan Voucher, Beli Sekarang, BAKPIA JUWARA SATOE)"
-    )
-
-    session_name_input = QLineEdit("Flash Sale Shopee")
-    product_note_input = QLineEdit("Verifikasi layar produk & varian di jendela scrcpy")
     log_box = QTextEdit()
     log_box.setReadOnly(True)
 
     btn_refresh = QPushButton("1. Pindai ADB")
     btn_flash_sale = QPushButton("Buka Flash Sale Shopee")
     btn_open_link_scrcpy = QPushButton("2. Buka Link + Mirror scrcpy")
-    btn_scan_ocr = QPushButton("3. Pindai Teks OCR")
-    btn_arm = QPushButton("4. Siagakan Sesi (Arm)")
-    btn_dispatch = QPushButton("5. Klik Target via OCR (Rust -> ADB)")
-    btn_dispatch.setEnabled(False)
+    btn_scan = QPushButton("3. Tes Baca Layar")
+    btn_tap_once = QPushButton("Klik Sekali via OCR")
+    btn_start = QPushButton("4. MULAI AUTO BELI")
+    btn_start.setStyleSheet("background:#ee4d2d; color:white; font-weight:bold; padding:6px;")
+    btn_stop = QPushButton("STOP")
+    btn_stop.setEnabled(False)
 
-    def update_status_bar(extra: str = "") -> None:
-        base = (
-            f"Status: {state.value} | scrcpy: {'ON' if scrcpy.is_running() else 'OFF'} "
-            f"| Order Confirmed: UNCONFIRMED"
-        )
-        status_label.setText(f"{base} | {extra}" if extra else base)
+    def set_state(new_state: AssistantState, extra: str = "") -> None:
+        nonlocal state
+        state = new_state
+        text = f"Status: {state.value} | scrcpy: {'ON' if scrcpy.is_running() else 'OFF'}"
+        status_label.setText(f"{text} | {extra}" if extra else text)
+        color = {
+            AssistantState.WAITING_FOR_CAPTCHA: "#ffd54f",
+            AssistantState.ORDER_PLACED: "#a5d6a7",
+            AssistantState.FAILED_OR_CANCELLED: "#ef9a9a",
+            AssistantState.AUTO_RUNNING: "#90caf9",
+        }.get(state, "transparent")
+        status_label.setStyleSheet(f"font-weight: bold; padding: 4px; background: {color};")
 
     def append_ui_log(event: str, msg: str) -> None:
         rec = audit.write(event, msg, session.device_serial)
-        log_box.append(f"[{rec['timestamp']}] {event}: {rec['message']}")
+        log_box.append(f"[{rec['timestamp'][11:23]}] {event}: {rec['message']}")
+
+    bridge.log.connect(append_ui_log)
+
+    def on_alert(msg: str) -> None:
+        append_ui_log("ALERT", msg)
+        if "CAPTCHA" in msg:
+            set_state(AssistantState.WAITING_FOR_CAPTCHA, "GESER CAPTCHA MANUAL - bot lanjut otomatis")
+        threading.Thread(target=play_alert_sound, daemon=True).start()
+        app.alert(window)
+
+    bridge.alert.connect(on_alert)
+
+    def require_ipc() -> Optional[RustIpcClient]:
+        if ipc is None:
+            append_ui_log("RUST_UNAVAILABLE", startup_error or "rust-executor tidak aktif.")
+        return ipc
 
     def refresh_devices() -> None:
-        nonlocal state
         device_combo.clear()
         try:
             devices = dm.list_devices()
             for d in devices:
                 device_combo.addItem(f"{d.serial} ({d.model} | {d.state})", d.serial)
-            state = AssistantState.DEVICE_DETECTED if devices else AssistantState.DISCONNECTED
-            update_status_bar()
+            set_state(AssistantState.DEVICE_DETECTED if devices else AssistantState.DISCONNECTED)
             append_ui_log("ADB_SCAN", f"Ditemukan {len(devices)} perangkat ADB.")
         except AdbNotFoundError as exc:
             append_ui_log("ADB_MISSING", str(exc))
         except Exception as exc:
             append_ui_log("ADB_ERROR", str(exc))
 
-    def open_url_and_scrcpy(override_url: str | None = None) -> None:
-        nonlocal state
+    def open_url_and_scrcpy(override_url: Optional[str] = None) -> None:
         serial = device_combo.currentData()
         if not serial:
-            append_ui_log("NO_DEVICE", "Pilih perangkat Android terotorisasi terlebih dahulu.")
+            append_ui_log("NO_DEVICE", "Pilih perangkat Android terlebih dahulu.")
             return
         session.device_serial = serial
         raw_url = override_url if override_url is not None else shopee_url_input.text().strip()
@@ -122,200 +235,250 @@ def main() -> int:
             shopee_url_input.setText(override_url)
         try:
             clean_url = validate_shopee_url(raw_url)
-            session.shopee_url = clean_url
         except ValueError as exc:
             append_ui_log("INVALID_URL", str(exc))
             return
-
-        # 1) Launch Genymobile scrcpy window on Windows
         try:
-            scrcpy.start_mirror(serial)
-            append_ui_log("SCRCPY_LAUNCHED", "Jendela mirror Android scrcpy dibuka di Windows.")
+            if not scrcpy.is_running():
+                scrcpy.start_mirror(serial)
+                append_ui_log("SCRCPY_LAUNCHED", "Jendela mirror scrcpy dibuka.")
         except ScrcpyNotFoundError as exc:
             append_ui_log("SCRCPY_MISSING", str(exc))
         except Exception as exc:
             append_ui_log("SCRCPY_ERROR", str(exc))
-
-        # 2) Ask Rust executor to open the validated Shopee URL on Android via ADB intent
+        client = require_ipc()
+        if client is None:
+            return
         try:
-            resp = ipc.send(
+            resp = client.send(
                 action="open_shopee_url",
                 session_id=session.session_id,
                 device_serial=serial,
                 shopee_url=clean_url,
             )
             if resp.get("status") == "accepted":
-                state = AssistantState.SHOPEE_OPENED_BY_USER
-                update_status_bar()
-                append_ui_log("SHOPEE_URL_OPENED", f"{resp.get('message')} ({resp.get('elapsed_ms')} ms)")
+                set_state(AssistantState.SHOPEE_OPENED)
+                append_ui_log("SHOPEE_URL_OPENED", f"{resp.get('message')} ({resp.get('ipc_roundtrip_ms')} ms)")
             else:
                 append_ui_log("OPEN_URL_REJECTED", str(resp.get("message")))
         except Exception as exc:
             append_ui_log("RUST_IPC_ERROR", str(exc))
 
-    def scan_ocr_preview() -> None:
+    def scan_preview() -> None:
         serial = device_combo.currentData()
         if not serial:
-            append_ui_log("NO_DEVICE", "Pilih perangkat Android terotorisasi sebelum memindai OCR.")
+            append_ui_log("NO_DEVICE", "Pilih perangkat Android terlebih dahulu.")
             return
+        labels = parse_target_labels(buy_labels_input.text()) + list(DEFAULT_PLACE_ORDER_LABELS)
         try:
-            targets = parse_target_labels(ocr_target_input.text())
-        except ValueError as exc:
-            append_ui_log("OCR_TARGET_BLOCKED", str(exc))
-            return
-
-        try:
-            match = ocr.scan_device_for_text(serial, targets)
-            if match.challenge_detected:
-                append_ui_log("OCR_CHALLENGE_SAFE_STOP", match.message)
-                update_status_bar("CAPTCHA/TANTANGAN TERDETEKSI - GESER MANUAL DI SCRCPY")
-            elif match.checkout_boundary_reached:
-                append_ui_log("CHECKOUT_MANUAL_HANDOFF", match.message)
-                update_status_bar("CHECKOUT SIAP - KONFIRMASI & BAYAR MANUAL DI SCRCPY")
-            elif match.found and match.matched_box is not None:
-                append_ui_log("OCR_MATCH_FOUND", match.message)
-                update_status_bar(
-                    f"[{match.screen_stage}] OCR: '{match.matched_box.text}' @ ({match.matched_box.center_x}, {match.matched_box.center_y})"
-                )
-            else:
-                append_ui_log("OCR_NO_MATCH", match.message)
-                update_status_bar(f"[{match.screen_stage}] OCR: Target belum terlihat di layar")
+            match = scanner.scan_device_for_text(serial, labels)
+            append_ui_log(
+                "SCAN",
+                f"{match.message} [sumber={scanner.last_source}, {scanner.last_read_ms} ms, {match.all_boxes_count} teks]",
+            )
         except OcrNotAvailableError as exc:
             append_ui_log("OCR_MISSING", str(exc))
         except Exception as exc:
-            append_ui_log("OCR_ERROR", str(exc))
+            append_ui_log("SCAN_ERROR", str(exc))
 
-    def arm_session() -> None:
-        nonlocal state
-        session.session_name = session_name_input.text().strip()
-        session.product_note = product_note_input.text().strip()
+    def tap_once() -> None:
+        serial = device_combo.currentData()
+        client = require_ipc()
+        if not serial or client is None:
+            return
+        labels = parse_target_labels(buy_labels_input.text()) + list(DEFAULT_PLACE_ORDER_LABELS)
+        try:
+            boxes = scanner.read_boxes(serial)
+            match = match_target_box(boxes, labels)
+            box = find_best_box(boxes, labels)
+            if match.challenge_detected or box is None:
+                append_ui_log("TAP_ONCE_SKIPPED", match.message)
+                return
+            resp = client.send(
+                action="dispatch_user_approved_action",
+                session_id=session.session_id,
+                device_serial=serial,
+                user_triggered=True,
+                tap_x=box.center_x,
+                tap_y=box.center_y,
+            )
+            append_ui_log("TAP_ONCE", f"'{box.text}' -> {resp.get('message')} ({resp.get('ipc_roundtrip_ms')} ms)")
+        except Exception as exc:
+            append_ui_log("TAP_ONCE_ERROR", str(exc))
+
+    def on_finished(result: RunResult) -> None:
+        btn_start.setEnabled(True)
+        btn_stop.setEnabled(False)
+        first = f", tap pertama t+{result.first_tap_delay_ms} ms" if result.first_tap_delay_ms is not None else ""
+        summary = f"{result.status.value} - {result.message} ({result.taps} tap, {result.elapsed_s} detik{first})"
+        append_ui_log("AUTO_DONE", summary)
+        if result.stage_timings:
+            append_ui_log("TIMING", ", ".join(f"{s}={ms} ms" for s, ms in result.stage_timings))
+        if result.status == RunStatus.ORDER_PLACED:
+            set_state(AssistantState.ORDER_PLACED, "PESANAN DIBUAT - selesaikan pembayaran di Shopee")
+            threading.Thread(target=play_alert_sound, daemon=True).start()
+        elif result.status in (RunStatus.NEEDS_PIN, RunStatus.CHECKOUT_READY, RunStatus.DRY_RUN_DONE):
+            set_state(AssistantState.WAITING_FOR_USER, result.message)
+        else:
+            set_state(AssistantState.FAILED_OR_CANCELLED, result.message)
+
+    bridge.finished.connect(on_finished)
+
+    def start_auto_buy() -> None:
+        nonlocal worker
+        if worker is not None and worker.is_alive():
+            return
+        client = require_ipc()
+        if client is None:
+            return
         session.device_serial = device_combo.currentData()
-        issues = session.validate_metadata()
+        session.shopee_url = shopee_url_input.text().strip()
+        issues = session.validate_for_auto_buy()
+        try:
+            start_at = parse_start_time(start_time_input.text())
+        except ValueError as exc:
+            issues.append(str(exc))
+            start_at = None
+        buy_labels = parse_target_labels(buy_labels_input.text())
+        if not buy_labels:
+            issues.append("Teks tombol beli wajib diisi.")
         if issues:
             append_ui_log("VALIDATION_FAILED", "; ".join(issues))
             return
-        try:
-            parse_target_labels(ocr_target_input.text())
-        except ValueError as exc:
-            append_ui_log("OCR_TARGET_BLOCKED", str(exc))
-            return
+        if start_time_input.text().strip() and start_at is None:
+            append_ui_log("START_NOW", "Jam mulai sudah lewat - auto beli langsung dimulai.")
 
+        # Verify the device once; afterwards taps skip the `adb devices` check.
         try:
-            resp = ipc.send(
+            resp = client.send(
                 action="validate_session",
                 session_id=session.session_id,
                 device_serial=session.device_serial or "",
             )
-            if resp.get("status") == "accepted":
-                session.armed = True
-                state = AssistantState.ARMED
-                btn_dispatch.setEnabled(True)
-                update_status_bar("SIAGA OCR (Menunggu pemicu pengguna)")
-                append_ui_log("SESSION_ARMED", f"Rust IPC OK ({resp.get('ipc_roundtrip_ms')} ms)")
-            else:
-                append_ui_log("RUST_REJECTED", str(resp.get("message")))
         except Exception as exc:
             append_ui_log("RUST_IPC_ERROR", str(exc))
-
-    def dispatch_action_via_ocr() -> None:
-        nonlocal state
-        if not session.armed or not session.device_serial:
+            return
+        if resp.get("status") != "accepted":
+            append_ui_log("DEVICE_NOT_READY", str(resp.get("message")))
             return
 
-        # Single-shot: always disarm immediately upon trigger
-        session.armed = False
-        btn_dispatch.setEnabled(False)
+        config = AutoBuyConfig(
+            shopee_url=validate_shopee_url(session.shopee_url),
+            buy_labels=tuple(buy_labels),
+            variant_labels=tuple(parse_target_labels(variant_input.text())),
+            auto_place_order=auto_order_check.isChecked(),
+            max_total_price=parse_rupiah_input(max_price_input.text()),
+            start_at=start_at,
+            early_ms=early_ms_spin.value(),
+            refresh_on_start=refresh_check.isChecked(),
+            max_runtime_s=float(runtime_spin.value()),
+            stop_on_sold_out=soldout_check.isChecked(),
+            dry_run=dry_run_check.isChecked(),
+        )
+        io = AdbDeviceIO(
+            serial=session.device_serial or "",
+            scanner=scanner,
+            ipc=client,
+            session_id=session.session_id,
+            on_alert=bridge.alert.emit,
+        )
 
-        try:
-            targets = parse_target_labels(ocr_target_input.text())
-            match = ocr.scan_device_for_text(session.device_serial, targets)
-        except Exception as exc:
-            state = AssistantState.FAILED_OR_CANCELLED
-            update_status_bar("SAFE STOP (OCR error)")
-            append_ui_log("OCR_DISPATCH_ABORTED", str(exc))
-            return
+        runner = AutoBuyRunner(io, config, log=bridge.log.emit)
+        stop_event.clear()
 
-        if match.challenge_detected:
-            # Never bypass CAPTCHA or verification challenges; pause safely for manual user handling
-            state = AssistantState.FAILED_OR_CANCELLED
-            update_status_bar("SAFE STOP - GESER CAPTCHA MANUAL DI SCRCPY")
-            append_ui_log("SAFE_STOP_CAPTCHA", match.message)
-            return
+        def work() -> None:
+            try:
+                result = runner.run(stop_event)
+            except Exception as exc:  # never leave the GUI stuck
+                result = RunResult(status=RunStatus.ERROR, message=str(exc), taps=runner.taps)
+            bridge.finished.emit(result)
 
-        if match.checkout_boundary_reached:
-            # Never auto-click Buat Pesanan / Bayar Sekarang; hand over to user in scrcpy
-            state = AssistantState.WAITING_FOR_USER_REVIEW
-            update_status_bar("BATAS CHECKOUT - KONFIRMASI & BAYAR MANUAL DI SCRCPY")
-            append_ui_log("CHECKOUT_MANUAL_HANDOFF", match.message)
-            return
+        worker = threading.Thread(target=work, daemon=True)
+        btn_start.setEnabled(False)
+        btn_stop.setEnabled(True)
+        mode = "MODE UJI" if config.dry_run else "AUTO BELI"
+        when = start_time_input.text().strip() if start_at else "sekarang"
+        set_state(AssistantState.AUTO_RUNNING, f"{mode} - mulai {when}")
+        append_ui_log(
+            "AUTO_START",
+            f"{mode}: tombol={list(config.buy_labels)}, variasi={list(config.variant_labels)}, "
+            f"batas harga={config.max_total_price or '-'}, Buat Pesanan otomatis={config.auto_place_order}",
+        )
+        worker.start()
 
-        if not match.found or match.matched_box is None:
-            state = AssistantState.FAILED_OR_CANCELLED
-            update_status_bar("TARGET OCR TIDAK DITEMUKAN")
-            append_ui_log("OCR_TARGET_NOT_FOUND", match.message)
-            return
+    def stop_auto_buy() -> None:
+        stop_event.set()
+        append_ui_log("AUTO_STOP", "Menghentikan auto beli...")
 
-        tap_x = match.matched_box.center_x
-        tap_y = match.matched_box.center_y
-        try:
-            resp = ipc.send(
-                action="dispatch_user_approved_action",
-                session_id=session.session_id,
-                device_serial=session.device_serial,
-                user_triggered=True,
-                tap_x=tap_x,
-                tap_y=tap_y,
-            )
-            state = AssistantState.WAITING_FOR_USER_REVIEW
-            update_status_bar(
-                f"Terkirim ke '{match.matched_box.text}' ({tap_x},{tap_y}) - Selesaikan pembayaran manual di scrcpy"
-            )
-            append_ui_log(
-                "OCR_ACTION_DISPATCHED",
-                (
-                    f"OCR klik '{match.matched_box.text}' @ ({tap_x},{tap_y}) -> "
-                    f"{resp.get('message')} (elapsed={resp.get('elapsed_ms')} ms, purchase_confirmed=False)"
-                ),
-            )
-        except Exception as exc:
-            state = AssistantState.FAILED_OR_CANCELLED
-            update_status_bar("SAFE STOP")
-            append_ui_log("SAFE_STOP", str(exc))
+    def on_log_state(event: str, _msg: str) -> None:
+        if event == "CAPTCHA_SOLVED":
+            set_state(AssistantState.AUTO_RUNNING, "CAPTCHA selesai - lanjut otomatis")
+
+    bridge.log.connect(on_log_state)
 
     btn_refresh.clicked.connect(refresh_devices)
     btn_flash_sale.clicked.connect(lambda: open_url_and_scrcpy(SHOPEE_FLASH_SALE_URL))
     btn_open_link_scrcpy.clicked.connect(lambda: open_url_and_scrcpy(None))
-    btn_scan_ocr.clicked.connect(scan_ocr_preview)
-    btn_arm.clicked.connect(arm_session)
-    btn_dispatch.clicked.connect(dispatch_action_via_ocr)
+    btn_scan.clicked.connect(scan_preview)
+    btn_tap_once.clicked.connect(tap_once)
+    btn_start.clicked.connect(start_auto_buy)
+    btn_stop.clicked.connect(stop_auto_buy)
+
+    # --- layout ---
+    form_box = QGroupBox("Pengaturan Auto Beli")
+    form = QFormLayout(form_box)
+    form.addRow("Perangkat Android (ADB):", device_combo)
+    form.addRow("Tautan produk Shopee:", shopee_url_input)
+    form.addRow("Teks tombol beli:", buy_labels_input)
+    form.addRow("Variasi (opsional):", variant_input)
+    form.addRow("Jam mulai flash sale:", start_time_input)
+    form.addRow("Mulai lebih awal:", early_ms_spin)
+    form.addRow("Batas total harga (Rp):", max_price_input)
+    form.addRow("Durasi maksimum:", runtime_spin)
+    checks = QHBoxLayout()
+    for cb in (auto_order_check, refresh_check, soldout_check, dry_run_check):
+        checks.addWidget(cb)
+    form.addRow(checks)
 
     row1 = QHBoxLayout()
-    row1.addWidget(btn_refresh)
-    row1.addWidget(btn_flash_sale)
-    row1.addWidget(btn_open_link_scrcpy)
-
+    for b in (btn_refresh, btn_flash_sale, btn_open_link_scrcpy):
+        row1.addWidget(b)
     row2 = QHBoxLayout()
-    row2.addWidget(btn_scan_ocr)
-    row2.addWidget(btn_arm)
-    row2.addWidget(btn_dispatch)
+    for b in (btn_scan, btn_tap_once, btn_start, btn_stop):
+        row2.addWidget(b)
+
+    hint = QLabel(
+        "Semua langkah otomatis sampai 'Buat Pesanan'. Hanya CAPTCHA/slider yang digeser manual "
+        "(akan berbunyi), lalu bot lanjut sendiri. PIN ShopeePay tidak pernah diketik bot - "
+        "pakai Virtual Account/Transfer/COD agar pesanan langsung terkunci."
+    )
+    hint.setWordWrap(True)
 
     layout.addWidget(status_label)
-    layout.addWidget(QLabel("Perangkat Android (ADB):"))
-    layout.addWidget(device_combo)
-    layout.addWidget(QLabel("Tautan Shopee (Flash Sale / Halaman Produk):"))
-    layout.addWidget(shopee_url_input)
-    layout.addWidget(QLabel("Teks Target OCR (scan tulisan dinamis tanpa koordinat tetap, dipisah koma):"))
-    layout.addWidget(ocr_target_input)
-    layout.addWidget(QLabel("Nama Sesi & Catatan Produk:"))
-    layout.addWidget(session_name_input)
-    layout.addWidget(product_note_input)
+    layout.addWidget(form_box)
     layout.addLayout(row1)
     layout.addLayout(row2)
+    layout.addWidget(hint)
     layout.addWidget(log_box)
 
     window.setCentralWidget(root)
-    app.aboutToQuit.connect(scrcpy.stop_mirror)
+
+    def shutdown() -> None:
+        stop_event.set()
+        scrcpy.stop_mirror()
+        if ipc is not None:
+            ipc.close()
+        if executor is not None:
+            executor.stop()
+
+    app.aboutToQuit.connect(shutdown)
+    set_state(AssistantState.DISCONNECTED)
+    if startup_error:
+        append_ui_log("RUST_UNAVAILABLE", startup_error)
+    else:
+        append_ui_log("RUST_READY", f"rust-executor aktif di 127.0.0.1:{executor.port if executor else '?'} (token acak).")
     window.show()
+    refresh_devices()
     return app.exec()
 
 

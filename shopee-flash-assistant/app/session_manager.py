@@ -1,5 +1,6 @@
 from __future__ import annotations
 from dataclasses import dataclass
+from datetime import datetime
 from typing import Optional
 from urllib.parse import urlparse
 
@@ -38,29 +39,44 @@ def validate_shopee_url(url: str) -> str:
 @dataclass
 class SaleSession:
     session_id: str
-    session_name: str
-    product_note: str
     shopee_url: str = ""
     device_serial: Optional[str] = None
-    expected_app: str = "Shopee"
-    armed: bool = False
-    requires_user_confirmation: bool = True
 
-    def validate_metadata(self) -> list[str]:
+    def validate_for_auto_buy(self) -> list[str]:
         issues: list[str] = []
-        if not self.session_name.strip():
-            issues.append("Nama sesi wajib diisi.")
-        if not self.product_note.strip():
-            issues.append("Catatan produk wajib diisi.")
-        if self.shopee_url.strip():
+        if not self.shopee_url.strip():
+            issues.append("Tautan produk Shopee wajib diisi untuk auto beli.")
+        else:
             try:
                 validate_shopee_url(self.shopee_url)
             except ValueError as exc:
                 issues.append(str(exc))
         if not self.device_serial:
-            issues.append("Perangkat Android harus dipilih secara eksplisit.")
-        if self.expected_app != "Shopee":
-            issues.append("Aplikasi target harus Shopee.")
-        if not self.requires_user_confirmation:
-            issues.append("Konfirmasi pengguna manual tidak boleh dinonaktifkan.")
+            issues.append("Perangkat Android harus dipilih.")
         return issues
+
+
+def parse_start_time(raw: str, now: Optional[datetime] = None) -> Optional[float]:
+    """Parses 'HH:MM' or 'HH:MM:SS' (local time, today) into an epoch value.
+    Empty -> None (start immediately). A time already past today -> None."""
+    text = raw.strip()
+    if not text:
+        return None
+    parts = text.split(":")
+    if len(parts) not in (2, 3) or not all(p.isdigit() for p in parts):
+        raise ValueError("Format jam mulai harus HH:MM atau HH:MM:SS, misal 12:00:00.")
+    hour, minute = int(parts[0]), int(parts[1])
+    second = int(parts[2]) if len(parts) == 3 else 0
+    if not (0 <= hour < 24 and 0 <= minute < 60 and 0 <= second < 60):
+        raise ValueError("Jam mulai tidak valid.")
+    now = now or datetime.now()
+    target = now.replace(hour=hour, minute=minute, second=second, microsecond=0)
+    if target <= now:
+        return None
+    return target.timestamp()
+
+
+def parse_rupiah_input(raw: str) -> Optional[int]:
+    digits = "".join(ch for ch in raw if ch.isdigit())
+    value = int(digits) if digits else 0
+    return value or None
