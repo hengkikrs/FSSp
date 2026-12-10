@@ -1,0 +1,18 @@
+[adb]
+executable = "adb"
+discovery_timeout_ms = 2000
+
+[ipc]
+host = "127.0.0.1"
+port = 47891
+timeout_ms = 1500
+protocol_version = 1
+
+[logging]
+audit_file = "logs/audit.jsonl"
+redact_sensitive_fields = true
+
+[safety]
+require_explicit_user_trigger = true
+allow_unattended_loops = false
+allow_payment_automation = false

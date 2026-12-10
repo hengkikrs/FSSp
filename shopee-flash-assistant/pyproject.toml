@@ -1,0 +1,23 @@
+[project]
+name = "shopee-flash-assistant"
+version = "1.0.0"
+description = "User-supervised Shopee flash sale desktop assistant (Python PySide6 + Tesseract OCR + Rust + ADB + scrcpy)"
+requires-python = ">=3.11"
+dependencies = [
+    "PySide6>=6.8.0",
+    "Pillow>=10.0.0",
+    "pytesseract>=0.3.10",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.3.0",
+]
+
+[build-system]
+requires = ["setuptools>=68.0.0"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["app*"]

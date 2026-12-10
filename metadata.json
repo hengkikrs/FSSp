@@ -1,0 +1,8 @@
+{
+  "name": "Shopee Flash Sale Assistant",
+  "description": "Konsol kendali dan arsitektur Python + Rust + ADB untuk membantu persiapan dan eksekusi pembelian flash sale Shopee secara terawasi, terukur, dan patuh aturan.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
