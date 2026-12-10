@@ -4,7 +4,14 @@ Aplikasi desktop Windows (**PySide6**) yang membeli produk flash sale Shopee sec
 
 **Otomatis penuh sampai pesanan dibuat:** halaman produk → *Beli Sekarang / Beli Dengan Voucher* → pilih variasi → *Beli Sekarang* → checkout → cek batas harga → **Buat Pesanan**.
 
-**Manual hanya untuk CAPTCHA/slider.** Saat CAPTCHA muncul, bot berbunyi, berhenti mengetuk, dan menunggu. Setelah Anda menggeser CAPTCHA di HP atau jendela scrcpy, bot melanjutkan sendiri.
+**Manual hanya untuk CAPTCHA/slider.** Saat CAPTCHA muncul:
+- jendela scrcpy langsung dibawa ke depan dan aktif (Windows), sehingga Anda bisa langsung menggeser dengan mouse;
+- alarm berbunyi terus sampai CAPTCHA selesai;
+- bot memeriksa layar tanpa jeda dan langsung menekan langkah berikutnya begitu CAPTCHA hilang.
+
+Setelah selesai, log `SPEED` menampilkan waktu sampai *Buat Pesanan*, lama CAPTCHA, dan jeda bot setelah CAPTCHA.
+
+**Tidak ada pesanan ganda:** setelah *Buat Pesanan* ditekan, bot tidak akan menekan *Beli* atau memuat ulang produk lagi. Jika hasilnya tidak terbaca dalam 20 detik, bot berhenti dan meminta Anda mengecek *Pesanan Saya*.
 
 ## Cara Pakai
 1. Klik ganda **`install-windows.bat`**. Installer memasang scrcpy, adb, Tesseract (dan data bahasa Indonesia), Rust, dan Python. Setelah itu installer mengompilasi `rust-executor.exe` dan menjalankan tes.
@@ -25,7 +32,7 @@ Bot **tidak pernah menyimpan atau mengetik PIN ShopeePay**, kata sandi, atau OTP
 
 ## Kecepatan
 - **Tap**: lewat satu `adb shell` yang tetap terbuka. Tidak ada lagi proses `adb.exe` baru dan cek `adb devices` di setiap tap.
-- **Baca layar**: mode `auto` memakai UI tree. Jika UI tree gagal 2x (biasanya karena countdown flash sale), bot beralih ke screenshot RAW + Tesseract.
+- **Baca layar**: mode `auto` memakai UI tree. Jika UI tree gagal 2x atau lebih lambat dari 0,8 detik (biasanya karena countdown flash sale), bot beralih ke screenshot RAW + Tesseract.
 - **Tesseract**:
   - membaca gambar setengah resolusi;
   - memakai `--psm 11` dan bahasa `ind+eng`;

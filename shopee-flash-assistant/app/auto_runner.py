@@ -35,6 +35,8 @@ from app.ocr_scanner import (
 
 class DeviceIO(Protocol):
     def read_screen(self) -> list[OcrTextBox]: ...
+    # Optional: `read_screen_fast()` - a cheaper, partial read used while a
+    # CAPTCHA is on screen. Falls back to read_screen() when absent.
     def tap(self, x: int, y: int) -> None: ...
     def back(self) -> None: ...
     def open_url(self, url: str) -> None: ...
@@ -50,6 +52,7 @@ class RunStatus(str, Enum):
     PRICE_LIMIT = "PRICE_LIMIT"
     TIMEOUT = "TIMEOUT"
     STOPPED = "STOPPED"
+    ORDER_UNCONFIRMED = "ORDER_UNCONFIRMED"
     ERROR = "ERROR"
 
 
@@ -82,6 +85,9 @@ class AutoBuyConfig:
     max_place_order_taps: int = 3
     max_price_retries: int = 5
     max_read_errors: int = 5
+    # After "Buat Pesanan" was tapped: how long to wait for a result screen
+    # before stopping (the bot never goes back to buy again by itself).
+    post_order_wait_s: float = 20.0
 
 
 @dataclass
@@ -92,6 +98,12 @@ class RunResult:
     elapsed_s: float = 0.0
     first_tap_delay_ms: Optional[float] = None
     stage_timings: list[tuple[str, float]] = field(default_factory=list)
+    # Time from start to the first "Buat Pesanan" tap.
+    place_order_ms: Optional[float] = None
+    # Total seconds a CAPTCHA was on screen.
+    captcha_s: float = 0.0
+    # Bot delay after each CAPTCHA: last read that still showed it -> next tap.
+    captcha_resume_ms: list[float] = field(default_factory=list)
 
 
 LogFn = Callable[[str, str], None]
@@ -119,6 +131,11 @@ class AutoBuyRunner:
         self._stage_timings: list[tuple[str, float]] = []
         self._io_errors = 0
         self._last_io_error = ""
+        self._last_any_tap = -1e9
+        self._place_order_ms: Optional[float] = None
+        self._captcha_s = 0.0
+        self._captcha_resume_ms: list[float] = []
+        self._captcha_cleared_at: Optional[float] = None
 
     # ------------------------------------------------------------------ helpers
     def _since_start_ms(self) -> float:
@@ -134,8 +151,13 @@ class AutoBuyRunner:
             return False
         if not self._safe(f"tap {what}", self.io.tap, box.center_x, box.center_y):
             return False
-        self._last_tap[key] = self.clock()
+        self._last_tap[key] = self._last_any_tap = self.clock()
         self.taps += 1
+        if what == "BUAT_PESANAN" and self._place_order_ms is None:
+            self._place_order_ms = self._since_start_ms()
+        if self._captcha_cleared_at is not None:
+            self._captcha_resume_ms.append(round((self.clock() - self._captcha_cleared_at) * 1000, 1))
+            self._captcha_cleared_at = None
         if self._first_tap_delay_ms is None and self._start_moment:
             self._first_tap_delay_ms = self._since_start_ms()
         self.log("TAP", f"{what}: '{box.text}' @ ({box.center_x},{box.center_y}) t+{self._since_start_ms()} ms")
@@ -165,9 +187,16 @@ class AutoBuyRunner:
             elapsed_s=round(elapsed, 3),
             first_tap_delay_ms=self._first_tap_delay_ms,
             stage_timings=list(self._stage_timings),
+            place_order_ms=self._place_order_ms,
+            captcha_s=round(self._captcha_s, 3),
+            captcha_resume_ms=list(self._captcha_resume_ms),
         )
 
-    def _read(self) -> list[OcrTextBox]:
+    def _read(self, fast: bool = False) -> list[OcrTextBox]:
+        if fast:
+            fast_fn = getattr(self.io, "read_screen_fast", None)
+            if fast_fn is not None:
+                return fast_fn()
         return self.io.read_screen()
 
     # ---------------------------------------------------------------- phase 1
@@ -244,7 +273,9 @@ class AutoBuyRunner:
         variants_done: set[str] = set()
         missing_variant_logged: set[str] = set()
         captcha_since: Optional[float] = None
+        captcha_last_seen = 0.0
         busy_logged = False
+        order_attempted_at: Optional[float] = None
         place_taps = 0
         last_place_tap = -1e9
         price_retries = 0
@@ -260,7 +291,7 @@ class AutoBuyRunner:
                 return self._result(RunStatus.ERROR, f"Perintah ke HP gagal berulang kali: {self._last_io_error}")
 
             try:
-                boxes = self._read()
+                boxes = self._read(fast=captcha_since is not None)
                 read_errors = 0
             except Exception as exc:
                 read_errors += 1
@@ -285,16 +316,23 @@ class AutoBuyRunner:
 
             # --- CAPTCHA: the only manual step. Pause, alert, auto-resume. ---
             if stage == Stage.CAPTCHA:
+                captcha_last_seen = self.clock()
                 if captcha_since is None:
-                    captcha_since = self.clock()
+                    captcha_since = captcha_last_seen
                     self.io.alert("CAPTCHA! Geser/selesaikan manual di HP atau jendela scrcpy. Bot lanjut otomatis setelahnya.")
-                self.sleep(0.25)
+                # No pause: poll with fast reads so the bot reacts the moment it is gone.
+                self.sleep(0.01)
                 continue
             if captcha_since is not None:
                 paused = self.clock() - captcha_since
                 deadline += paused  # time spent on the CAPTCHA does not count
+                self._captcha_s += paused
+                self._captcha_cleared_at = captcha_last_seen
                 self.log("CAPTCHA_SOLVED", f"CAPTCHA selesai ({paused:.1f} detik). Melanjutkan otomatis.")
                 captcha_since = None
+                if stage in (Stage.UNKNOWN, Stage.NOT_STARTED, Stage.FLASH_SALE_LIST, Stage.SOLD_OUT):
+                    # The fast read only sees part of the screen: confirm with a full read.
+                    continue
 
             if stage == Stage.BUSY:
                 if not busy_logged:
@@ -306,6 +344,20 @@ class AutoBuyRunner:
 
             if stage == Stage.ORDER_SUCCESS:
                 return self._result(RunStatus.ORDER_PLACED, "Pesanan berhasil dibuat. Cek & selesaikan pembayaran di aplikasi Shopee.")
+
+            # After "Buat Pesanan" the bot only finishes this checkout; it never
+            # taps "Beli" or reloads the product again (no double orders).
+            if order_attempted_at is not None and stage not in (
+                Stage.CHECKOUT, Stage.PIN_ENTRY, Stage.ERROR_POPUP
+            ):
+                if self.clock() - order_attempted_at > cfg.post_order_wait_s:
+                    self.io.alert("Status pesanan tidak terbaca - cek 'Pesanan Saya' di Shopee.")
+                    return self._result(
+                        RunStatus.ORDER_UNCONFIRMED,
+                        "Buat Pesanan sudah ditekan tapi hasilnya tidak terbaca. Cek 'Pesanan Saya' di Shopee.",
+                    )
+                self.sleep(0.1)
+                continue
 
             if stage == Stage.PIN_ENTRY:
                 self.io.alert("Pesanan dibuat - masukkan PIN ShopeePay manual di HP.")
@@ -358,6 +410,8 @@ class AutoBuyRunner:
                 if self._tap(box, "BUAT_PESANAN", guard_s=0.0):
                     place_taps += 1
                     last_place_tap = self.clock()
+                    if order_attempted_at is None:
+                        order_attempted_at = last_place_tap
                 continue
 
             if stage == Stage.VARIANT_SHEET:
@@ -391,7 +445,10 @@ class AutoBuyRunner:
 
             # NOT_STARTED, UNKNOWN, list page, product page without button:
             # reload the product link periodically so the buy button appears.
-            if cfg.shopee_url and self.clock() - last_refresh >= cfg.refresh_interval_s:
+            # Only reload after the screen stayed quiet (no tap, no reload) for a
+            # while: right after a tap an unknown screen is usually just loading.
+            quiet_for = self.clock() - max(last_refresh, self._last_any_tap)
+            if cfg.shopee_url and quiet_for >= cfg.refresh_interval_s:
                 self._safe("buka URL", self.io.open_url, cfg.shopee_url)
                 last_refresh = self.clock()
                 self.log("REFRESH", f"Membuka ulang tautan produk (layar {stage}).")

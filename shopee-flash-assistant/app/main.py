@@ -3,6 +3,7 @@ from __future__ import annotations
 import shutil
 import sys
 import threading
+import time
 from pathlib import Path
 from typing import Any, Optional
 
@@ -46,6 +47,21 @@ def load_config() -> dict[str, Any]:
             except (OSError, tomllib.TOMLDecodeError):
                 return {}
     return {}
+
+
+def captcha_alarm_loop(active: "threading.Event") -> None:
+    """Short beeps until the CAPTCHA is solved, so it cannot be missed."""
+    while active.is_set():
+        if sys.platform == "win32":
+            try:
+                import winsound
+
+                winsound.Beep(2000, 120)
+            except Exception:
+                pass
+        else:
+            print("\a", end="", flush=True)
+        time.sleep(0.35)
 
 
 def play_alert_sound() -> None:
@@ -115,6 +131,7 @@ def main() -> int:
     session = SaleSession(session_id="session-0001")
     state = AssistantState.DISCONNECTED
     stop_event = threading.Event()
+    captcha_active = threading.Event()
     worker: Optional[threading.Thread] = None
 
     # --- rust-executor child process (random port + auth token) ---
@@ -201,7 +218,14 @@ def main() -> int:
         append_ui_log("ALERT", msg)
         if "CAPTCHA" in msg:
             set_state(AssistantState.WAITING_FOR_CAPTCHA, "GESER CAPTCHA MANUAL - bot lanjut otomatis")
-        threading.Thread(target=play_alert_sound, daemon=True).start()
+            # Put the phone mirror in front of the mouse right away.
+            if scrcpy.bring_to_front():
+                append_ui_log("SCRCPY_FOCUS", "Jendela scrcpy dibawa ke depan - geser CAPTCHA sekarang.")
+            if not captcha_active.is_set():
+                captcha_active.set()
+                threading.Thread(target=captcha_alarm_loop, args=(captcha_active,), daemon=True).start()
+        else:
+            threading.Thread(target=play_alert_sound, daemon=True).start()
         app.alert(window)
 
     bridge.alert.connect(on_alert)
@@ -307,11 +331,21 @@ def main() -> int:
             append_ui_log("TAP_ONCE_ERROR", str(exc))
 
     def on_finished(result: RunResult) -> None:
+        captcha_active.clear()
         btn_start.setEnabled(True)
         btn_stop.setEnabled(False)
         first = f", tap pertama t+{result.first_tap_delay_ms} ms" if result.first_tap_delay_ms is not None else ""
         summary = f"{result.status.value} - {result.message} ({result.taps} tap, {result.elapsed_s} detik{first})"
         append_ui_log("AUTO_DONE", summary)
+        if result.place_order_ms is not None:
+            parts = [f"Waktu sampai 'Buat Pesanan': {result.place_order_ms / 1000:.2f} detik"]
+            if result.captcha_s:
+                bot_s = result.place_order_ms / 1000 - result.captcha_s
+                parts.append(f"CAPTCHA {result.captcha_s:.2f} detik")
+                parts.append(f"waktu bot tanpa CAPTCHA {bot_s:.2f} detik")
+            if result.captcha_resume_ms:
+                parts.append("jeda bot setelah CAPTCHA " + ", ".join(f"{ms:.0f} ms" for ms in result.captcha_resume_ms))
+            append_ui_log("SPEED", " | ".join(parts))
         if result.stage_timings:
             append_ui_log("TIMING", ", ".join(f"{s}={ms} ms" for s, ms in result.stage_timings))
         if result.status == RunStatus.ORDER_PLACED:
@@ -347,6 +381,14 @@ def main() -> int:
             return
         if start_time_input.text().strip() and start_at is None:
             append_ui_log("START_NOW", "Jam mulai sudah lewat - auto beli langsung dimulai.")
+
+        # Have the mirror open before the sale so a CAPTCHA can be solved at once.
+        if not scrcpy.is_running():
+            try:
+                scrcpy.start_mirror(session.device_serial or "")
+                append_ui_log("SCRCPY_LAUNCHED", "Jendela mirror scrcpy dibuka (siap untuk CAPTCHA).")
+            except Exception as exc:
+                append_ui_log("SCRCPY_MISSING", f"scrcpy tidak bisa dibuka: {exc}")
 
         # Verify the device once; afterwards taps skip the `adb devices` check.
         try:
@@ -408,10 +450,12 @@ def main() -> int:
 
     def stop_auto_buy() -> None:
         stop_event.set()
+        captcha_active.clear()
         append_ui_log("AUTO_STOP", "Menghentikan auto beli...")
 
     def on_log_state(event: str, _msg: str) -> None:
         if event == "CAPTCHA_SOLVED":
+            captcha_active.clear()
             set_state(AssistantState.AUTO_RUNNING, "CAPTCHA selesai - lanjut otomatis")
 
     bridge.log.connect(on_log_state)
@@ -465,6 +509,7 @@ def main() -> int:
 
     def shutdown() -> None:
         stop_event.set()
+        captcha_active.clear()
         scrcpy.stop_mirror()
         if ipc is not None:
             ipc.close()

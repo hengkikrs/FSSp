@@ -518,6 +518,8 @@ class ScreenOcrScanner:
     mode="auto": try the accessibility tree first; if it fails twice in a row
     (typical on flash-sale pages with a ticking countdown) it is skipped for
     `ui_retry_after_s` seconds and screenshots + Tesseract are used directly.
+    A UI-tree read slower than `ui_slow_ms` disables it the same way: on a
+    real Shopee page OCR (~0.5 s) then beats a 1-3 s accessibility dump.
     """
 
     def __init__(
@@ -526,14 +528,20 @@ class ScreenOcrScanner:
         *,
         mode: str = "auto",
         ocr_scale: float = 0.5,
-        ui_timeout_s: float = 2.5,
-        ui_retry_after_s: float = 30.0,
+        ui_timeout_s: float = 1.5,
+        ui_retry_after_s: float = 60.0,
+        ui_slow_ms: float = 800.0,
+        fast_scale: float = 0.4,
+        fast_top_ratio: float = 0.2,
     ) -> None:
         self.adb_path = adb_path
         self.mode = mode
         self.ocr_scale = ocr_scale
         self.ui_timeout_s = ui_timeout_s
         self.ui_retry_after_s = ui_retry_after_s
+        self.ui_slow_ms = ui_slow_ms
+        self.fast_scale = fast_scale
+        self.fast_top_ratio = fast_top_ratio
         self._ui_failures = 0
         self._ui_disabled_until = 0.0
         self._tess_lang: Optional[str] = None
@@ -603,7 +611,15 @@ class ScreenOcrScanner:
             self._tess_lang = "ind+eng" if "ind" in langs else "eng"
         return self._tess_lang
 
-    def extract_tesseract_boxes(self, image: Any) -> list[OcrTextBox]:
+    def extract_tesseract_boxes(
+        self,
+        image: Any,
+        *,
+        scale: Optional[float] = None,
+        top_ratio: float = 0.0,
+    ) -> list[OcrTextBox]:
+        """OCR of `image`. `top_ratio` skips the top part of the screen (status
+        bar / header) to save time; box coordinates stay in device pixels."""
         try:
             import pytesseract  # type: ignore
             from PIL import Image  # type: ignore
@@ -617,7 +633,12 @@ class ScreenOcrScanner:
         pytesseract.pytesseract.tesseract_cmd = tess_exe
 
         gray = ocr_grayscale(image)
-        scale = self.ocr_scale if 0 < self.ocr_scale < 1 else 1.0
+        y_offset = 0
+        if 0 < top_ratio < 1:
+            y_offset = int(gray.height * top_ratio)
+            gray = gray.crop((0, y_offset, gray.width, gray.height))
+        scale = self.ocr_scale if scale is None else scale
+        scale = scale if 0 < scale < 1 else 1.0
         if scale != 1.0:
             gray = gray.resize((int(gray.width * scale), int(gray.height * scale)), Image.BILINEAR)
         data = pytesseract.image_to_data(
@@ -626,7 +647,13 @@ class ScreenOcrScanner:
             config="--psm 11",
             output_type=pytesseract.Output.DICT,
         )
-        return group_tesseract_words(data, scale=scale)
+        boxes = group_tesseract_words(data, scale=scale)
+        if y_offset:
+            boxes = [
+                OcrTextBox(b.text, b.confidence, b.left, b.top + y_offset, b.right, b.bottom + y_offset)
+                for b in boxes
+            ]
+        return boxes
 
     # -- combined -----------------------------------------------------------
     def read_boxes(self, device_serial: str) -> list[OcrTextBox]:
@@ -636,14 +663,15 @@ class ScreenOcrScanner:
         use_ui = self.mode in ("auto", "uiautomator") and time.monotonic() >= self._ui_disabled_until
         if use_ui:
             boxes = self.capture_ui_tree_boxes(device_serial)
+            ui_ms = (time.perf_counter() - t0) * 1000
             if boxes:
                 self._ui_failures = 0
                 source = "ui"
             else:
                 self._ui_failures += 1
-                if self._ui_failures >= 2:
-                    self._ui_disabled_until = time.monotonic() + self.ui_retry_after_s
-                    self._ui_failures = 0
+            if self._ui_failures >= 2 or (self.mode == "auto" and ui_ms > self.ui_slow_ms):
+                self._ui_disabled_until = time.monotonic() + self.ui_retry_after_s
+                self._ui_failures = 0
         need_ocr = self.mode == "ocr" or (
             self.mode == "auto" and (not boxes or classify_shopee_screen(boxes) == Stage.UNKNOWN)
         )
@@ -652,6 +680,17 @@ class ScreenOcrScanner:
             boxes = boxes + self.extract_tesseract_boxes(image)
             source = f"{source}+ocr" if source else "ocr"
         self.last_source = source
+        self.last_read_ms = round((time.perf_counter() - t0) * 1000, 1)
+        return boxes
+
+    def read_boxes_fast(self, device_serial: str) -> list[OcrTextBox]:
+        """Quick read used while a CAPTCHA is on screen: screenshot + OCR of
+        the lower 80% at reduced scale, no UI-tree dump. Enough to see whether
+        the CAPTCHA is gone and to find the bottom action button."""
+        t0 = time.perf_counter()
+        image = self.capture_screen_image(device_serial)
+        boxes = self.extract_tesseract_boxes(image, scale=self.fast_scale, top_ratio=self.fast_top_ratio)
+        self.last_source = "ocr-fast"
         self.last_read_ms = round((time.perf_counter() - t0) * 1000, 1)
         return boxes
 

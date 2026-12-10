@@ -37,6 +37,9 @@ class AdbDeviceIO:
     def read_screen(self) -> list[OcrTextBox]:
         return self.scanner.read_boxes(self.serial)
 
+    def read_screen_fast(self) -> list[OcrTextBox]:
+        return self.scanner.read_boxes_fast(self.serial)
+
     def tap(self, x: int, y: int) -> None:
         self._send("dispatch_user_approved_action", user_triggered=True, tap_x=x, tap_y=y)
 

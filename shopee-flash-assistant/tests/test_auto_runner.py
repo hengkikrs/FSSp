@@ -46,6 +46,9 @@ class FakeShopee:
         pin_after_order: bool = False,
         sold_out: bool = False,
         start_screen: str = "product",
+        loading_reads: int = 0,
+        fast_read_s: Optional[float] = None,
+        hang_after_order: bool = False,
     ) -> None:
         self.clock = clock
         self.sale_start = sale_start
@@ -64,10 +67,28 @@ class FakeShopee:
         self.orders = 0
         self.early_taps = 0
         self.checkout_visits = 0
+        self.loading_reads = loading_reads
+        self.loading = 0
+        self.hang_after_order = hang_after_order
+        self.fast_reads = 0
+        if fast_read_s is not None:
+            self.fast_read_s = fast_read_s
+            self.read_screen_fast = self._read_fast  # type: ignore[method-assign]
 
     # DeviceIO -------------------------------------------------------------
+    def _read_fast(self) -> list[OcrTextBox]:
+        self.fast_reads += 1
+        boxes = self._screen_boxes(self.fast_read_s)
+        return [b for b in boxes if b.top >= 480]  # lower 80% only
+
     def read_screen(self) -> list[OcrTextBox]:
-        self.clock.sleep(self.read_s)
+        return self._screen_boxes(self.read_s)
+
+    def _screen_boxes(self, cost: float) -> list[OcrTextBox]:
+        self.clock.sleep(cost)
+        if self.loading > 0:
+            self.loading -= 1
+            return [box("Memuat...", 400, 1150, 680, 1200)]
         title = box("Produk Flash Sale Keren", 40, 900, 1040, 980)
         if self.screen == "product":
             if self.sold_out:
@@ -101,6 +122,7 @@ class FakeShopee:
     def tap(self, x: int, y: int) -> None:
         self.clock.sleep(self.tap_s)
         hit = lambda b: b.left <= x <= b.right and b.top <= y <= b.bottom  # noqa: E731
+        before = self.screen
         self.taps.append((self.clock.time(), self.screen))
         if self.screen == "product" and hit(BUY_BTN):
             if self.clock.time() < self.sale_start:
@@ -117,6 +139,10 @@ class FakeShopee:
         elif self.screen == "checkout" and hit(ORDER_BTN):
             self.orders += 1
             self.screen = "pin" if self.pin_after_order else "done"
+            if self.hang_after_order:
+                self.screen = "blank"
+        if self.screen != before:
+            self.loading = self.loading_reads
 
     def back(self) -> None:
         self.backs += 1
@@ -163,6 +189,34 @@ class AutoRunnerTest(unittest.TestCase):
         self.assertEqual(shop.orders, 1)
         # No taps while the CAPTCHA was on screen.
         self.assertFalse(any(screen == "captcha" for _, screen in shop.taps))
+
+    def test_captcha_uses_fast_reads_and_reports_timings(self) -> None:
+        clock = FakeClock()
+        shop = FakeShopee(clock, clock.time(), captcha_reads=10, fast_read_s=0.2)
+        result = make(clock, shop).run()
+        self.assertEqual(result.status, RunStatus.ORDER_PLACED, result.message)
+        self.assertGreaterEqual(shop.fast_reads, 9)
+        self.assertGreater(result.captcha_s, 1.0)
+        self.assertEqual(len(result.captcha_resume_ms), 1)
+        # last CAPTCHA read -> fast read sees checkout -> tap: ~0.2 s + tap 0.2 s
+        self.assertLessEqual(result.captcha_resume_ms[0], 450)
+        self.assertIsNotNone(result.place_order_ms)
+
+    def test_loading_screens_do_not_trigger_reload(self) -> None:
+        clock = FakeClock()
+        shop = FakeShopee(clock, clock.time(), loading_reads=3)
+        result = make(clock, shop).run()
+        self.assertEqual(result.status, RunStatus.ORDER_PLACED, result.message)
+        self.assertEqual(shop.urls_opened, 0)
+        self.assertEqual(shop.orders, 1)
+
+    def test_never_buys_again_after_place_order(self) -> None:
+        clock = FakeClock()
+        shop = FakeShopee(clock, clock.time(), hang_after_order=True)
+        result = make(clock, shop, post_order_wait_s=5).run()
+        self.assertEqual(result.status, RunStatus.ORDER_UNCONFIRMED)
+        self.assertEqual(shop.orders, 1)
+        self.assertEqual(shop.urls_opened, 0)
 
     def test_price_above_limit_goes_back_and_retries(self) -> None:
         clock = FakeClock()
