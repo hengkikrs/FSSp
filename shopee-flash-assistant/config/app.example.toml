@@ -4,9 +4,9 @@
 executable = "adb"
 
 [screen]
-# auto = coba UI tree Android dulu, beralih ke screenshot + Tesseract jika gagal/lambat
-# uiautomator = hanya UI tree | ocr = hanya screenshot + Tesseract
-mode = "auto"
+# ocr = screenshot + Tesseract (disarankan; UI tree aplikasi Shopee lambat/kosong)
+# auto = coba UI tree Android dulu, beralih ke OCR jika gagal/lambat | uiautomator = hanya UI tree
+mode = "ocr"
 # Skala gambar untuk Tesseract (0.5 = setengah resolusi, ~2-3x lebih cepat)
 ocr_scale = 0.5
 
@@ -17,7 +17,7 @@ auto_place_order = true      # tekan "Buat Pesanan" otomatis
 max_total_price = 0          # 0 = tanpa batas; contoh 150000
 early_ms = 0                 # mulai sekian ms sebelum jam flash sale
 max_runtime_s = 180
-refresh_on_start = false
+refresh_on_start = true      # muat ulang produk tepat jam mulai (harga flash muncul)
 stop_on_sold_out = true
 dry_run = false              # true = berhenti sebelum "Buat Pesanan"
 

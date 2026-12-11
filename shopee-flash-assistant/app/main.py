@@ -123,7 +123,7 @@ def main() -> int:
     scrcpy = ScrcpyManager()
     scanner = ScreenOcrScanner(
         adb_exe,
-        mode=str(screen_cfg.get("mode", "auto")),
+        mode=str(screen_cfg.get("mode", "ocr")),
         ocr_scale=float(screen_cfg.get("ocr_scale", 0.5)),
     )
     audit = AuditLogger(str(BASE_DIR / "logs" / "audit.jsonl"))
@@ -216,11 +216,15 @@ def main() -> int:
 
     def on_alert(msg: str) -> None:
         append_ui_log("ALERT", msg)
-        if "CAPTCHA" in msg:
-            set_state(AssistantState.WAITING_FOR_CAPTCHA, "GESER CAPTCHA MANUAL - bot lanjut otomatis")
+        manual_step = "CAPTCHA" in msg or "PEMBAYARAN" in msg
+        if manual_step:
+            if "CAPTCHA" in msg:
+                set_state(AssistantState.WAITING_FOR_CAPTCHA, "GESER CAPTCHA MANUAL - bot lanjut otomatis")
+            else:
+                set_state(AssistantState.WAITING_FOR_CAPTCHA, "PILIH METODE PEMBAYARAN MANUAL - bot lanjut otomatis")
             # Put the phone mirror in front of the mouse right away.
             if scrcpy.bring_to_front():
-                append_ui_log("SCRCPY_FOCUS", "Jendela scrcpy dibawa ke depan - geser CAPTCHA sekarang.")
+                append_ui_log("SCRCPY_FOCUS", "Jendela scrcpy dibawa ke depan - selesaikan langkah manual sekarang.")
             if not captcha_active.is_set():
                 captcha_active.set()
                 threading.Thread(target=captcha_alarm_loop, args=(captcha_active,), daemon=True).start()
@@ -298,7 +302,7 @@ def main() -> int:
             match = scanner.scan_device_for_text(serial, labels)
             append_ui_log(
                 "SCAN",
-                f"{match.message} [sumber={scanner.last_source}, {scanner.last_read_ms} ms, {match.all_boxes_count} teks]",
+                f"{match.message} [{scanner.last_detail or scanner.last_source}, {match.all_boxes_count} teks]",
             )
         except OcrNotAvailableError as exc:
             append_ui_log("OCR_MISSING", str(exc))
@@ -454,9 +458,9 @@ def main() -> int:
         append_ui_log("AUTO_STOP", "Menghentikan auto beli...")
 
     def on_log_state(event: str, _msg: str) -> None:
-        if event == "CAPTCHA_SOLVED":
+        if event in ("CAPTCHA_SOLVED", "PAYMENT_SELECTED"):
             captcha_active.clear()
-            set_state(AssistantState.AUTO_RUNNING, "CAPTCHA selesai - lanjut otomatis")
+            set_state(AssistantState.AUTO_RUNNING, "Langkah manual selesai - lanjut otomatis")
 
     bridge.log.connect(on_log_state)
 
@@ -492,8 +496,8 @@ def main() -> int:
         row2.addWidget(b)
 
     hint = QLabel(
-        "Semua langkah otomatis sampai 'Buat Pesanan'. Hanya CAPTCHA/slider yang digeser manual "
-        "(akan berbunyi), lalu bot lanjut sendiri. PIN ShopeePay tidak pernah diketik bot - "
+        "Semua langkah otomatis sampai 'Buat Pesanan'. Hanya CAPTCHA/slider (dan pilih metode "
+        "pembayaran bila Shopee meminta) yang manual (akan berbunyi), lalu bot lanjut sendiri. PIN ShopeePay tidak pernah diketik bot - "
         "pakai Virtual Account/Transfer/COD agar pesanan langsung terkunci."
     )
     hint.setWordWrap(True)

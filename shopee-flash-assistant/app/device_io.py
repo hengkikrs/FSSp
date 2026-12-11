@@ -34,6 +34,11 @@ class AdbDeviceIO:
             raise RuntimeError(f"{action} gagal: {resp.get('code')} {resp.get('message')}")
         return resp
 
+    @property
+    def last_detail(self) -> str:
+        """How the last screen read was done (source, ms) - shown in the log."""
+        return getattr(self.scanner, "last_detail", "")
+
     def read_screen(self) -> list[OcrTextBox]:
         return self.scanner.read_boxes(self.serial)
 

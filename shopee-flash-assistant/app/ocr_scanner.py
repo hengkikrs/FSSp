@@ -25,6 +25,7 @@ from typing import Any, Iterable, Optional, Sequence
 
 class Stage:
     CAPTCHA = "CAPTCHA"
+    PAYMENT_REQUIRED = "PAYMENT_REQUIRED"
     PIN_ENTRY = "PIN_ENTRY"
     ORDER_SUCCESS = "ORDER_SUCCESS"
     BUSY = "BUSY"
@@ -54,6 +55,13 @@ CHALLENGE_KEYWORDS: tuple[str, ...] = (
     "drag the slider",
 )
 
+# Checkout without a chosen payment method: the user picks one by hand.
+PAYMENT_REQUIRED_KEYWORDS: tuple[str, ...] = (
+    "pilih metode pembayaran",
+    "silakan pilih metode",
+    "select payment method",
+)
+
 # Virtual queue / server busy: wait without tapping, then continue.
 BUSY_KEYWORDS: tuple[str, ...] = (
     "antrean",
@@ -72,11 +80,15 @@ PIN_KEYWORDS: tuple[str, ...] = (
     "enter your pin",
 )
 
+# Screens after "Buat Pesanan" (only trusted once the bot pressed it).
 ORDER_SUCCESS_KEYWORDS: tuple[str, ...] = (
     "pesanan berhasil",
     "pembayaran berhasil",
     "menunggu pembayaran",
     "pesanan telah dibuat",
+    "bayar sebelum",
+    "batas waktu pembayaran",
+    "selesaikan pembayaran",
     "order placed",
     "order successful",
 )
@@ -93,6 +105,8 @@ CHECKOUT_REVIEW_MARKERS: tuple[str, ...] = (
     "total pembayaran",
     "rincian pembayaran",
     "metode pembayaran",
+    "opsi pengiriman",
+    "pesan untuk penjual",
     "place order",
 )
 
@@ -152,11 +166,23 @@ DEFAULT_POPUP_DISMISS_LABELS: tuple[str, ...] = (
     "Mengerti",
     "Tutup",
 )
+# Buttons that identify a product page (fuzzy-matched, unlike the bare "Beli").
+PRODUCT_BUTTON_LABELS: tuple[str, ...] = ("Beli Dengan Voucher", "Beli Sekarang", "Masukkan Keranjang")
 # Kept for the manual "scan" preview in the GUI.
 DEFAULT_TARGET_LABELS: tuple[str, ...] = DEFAULT_BUY_LABELS + DEFAULT_PLACE_ORDER_LABELS
 
+# Never tap a box containing one of these words, even on a fuzzy match
+# ('Batal Pesanan' is 88% similar to 'Buat Pesanan').
+NEVER_TAP_WORDS: tuple[str, ...] = ("batal", "batalkan", "hapus", "cancel", "kembali", "belanja lagi")
+
 BOUNDS_RE = re.compile(r"\[(\d+),(\d+)\]\[(\d+),(\d+)\]")
 RUPIAH_RE = re.compile(r"rp\s*([0-9][0-9.,]*)", re.I)
+# A full Rupiah amount like 'Rp15.140.050'. OCR may misread the 'p'
+# ('RP', 'RB', 'RD'), so any one letter after 'R' is accepted; the digits must
+# form complete groups of three, so a garbled amount is rejected, not guessed.
+STRICT_RUPIAH_RE = re.compile(r"(?<![a-z])r[a-z]?\s*(\d{1,3}(?:[.,]\d{3})+)(?![\d.,]*\d)", re.I)
+# Amounts below Rp1.000 (flash prices such as 'Rp12') have no thousands group.
+SMALL_RUPIAH_RE = re.compile(r"(?<![a-z])r[a-z]?\s*(\d{1,3})(?![\d.,])", re.I)
 
 
 @dataclass(frozen=True)
@@ -223,11 +249,13 @@ def classify_shopee_screen(boxes: Sequence[OcrTextBox]) -> str:
         return Stage.BUSY
     if _contains_any(boxes, ERROR_POPUP_KEYWORDS):
         return Stage.ERROR_POPUP
-    if _contains_any(boxes, CHECKOUT_REVIEW_MARKERS):
+    if _contains_any(boxes, PAYMENT_REQUIRED_KEYWORDS):
+        return Stage.PAYMENT_REQUIRED
+    if _contains_any(boxes, CHECKOUT_REVIEW_MARKERS) or find_best_box(boxes, DEFAULT_PLACE_ORDER_LABELS):
         return Stage.CHECKOUT
     if _contains_any(boxes, VARIANT_SHEET_MARKERS):
         return Stage.VARIANT_SHEET
-    if _contains_any(boxes, PRODUCT_PAGE_MARKERS):
+    if _contains_any(boxes, PRODUCT_PAGE_MARKERS) or find_best_box(boxes, PRODUCT_BUTTON_LABELS):
         return Stage.PRODUCT_PAGE
     if _contains_any(boxes, SOLD_OUT_KEYWORDS):
         return Stage.SOLD_OUT
@@ -238,19 +266,30 @@ def classify_shopee_screen(boxes: Sequence[OcrTextBox]) -> str:
     return Stage.UNKNOWN
 
 
+def _letters(text: str) -> str:
+    return re.sub(r"\s+", " ", re.sub(r"[^a-z ]", " ", text)).strip()
+
+
 def _match_tier(target: str, text: str) -> int:
     """3 = exact, 2 = target is a whole-word phrase inside text,
-    1 = text is a fragment of a multi-line target label, or a near-identical
-    OCR misread ('Buat Pesana', 'Beli Sekarag'), 0 = no match."""
+    1 = text is a fragment of a multi-line target label, or an OCR misread
+    ('Bell Sekarang', 'Bel Veagan Voucher'), 0 = no match."""
     if target == text:
         return 3
     if re.search(rf"(?<!\w){re.escape(target)}(?!\w)", text):
         return 2
     if len(text) >= 4 and re.search(rf"(?<!\w){re.escape(text)}(?!\w)", target):
         return 1
-    if len(target) >= 6 and SequenceMatcher(None, target, text).ratio() >= 0.88:
-        return 1
+    clean = _letters(text)
+    if len(target) >= 6 and clean:
+        threshold = 0.80 if len(target) >= 10 else 0.88
+        if SequenceMatcher(None, target, clean).ratio() >= threshold:
+            return 1
     return 0
+
+
+def _never_tap(norm_text: str) -> bool:
+    return any(re.search(rf"(?<!\w){re.escape(w)}(?!\w)", norm_text) for w in NEVER_TAP_WORDS)
 
 
 def find_best_box(
@@ -276,7 +315,7 @@ def find_best_box(
         if box.center_y < screen_h * min_y_ratio:
             continue
         norm = normalize_ocr_text(box.text)
-        if not norm:
+        if not norm or _never_tap(norm):
             continue
         for idx, target in enumerate(targets):
             tier = _match_tier(target, norm)
@@ -296,37 +335,74 @@ def parse_rupiah(text: str) -> Optional[int]:
     return int(digits) if digits else None
 
 
+def parse_strict_rupiah(text: str, allow_small: bool = False) -> Optional[int]:
+    m = STRICT_RUPIAH_RE.search(text)
+    if not m and allow_small:
+        m = SMALL_RUPIAH_RE.search(text)
+    if not m:
+        return None
+    return int(re.sub(r"[^0-9]", "", m.group(1)))
+
+
+_TOTAL_EXCLUDE_RE = re.compile(r"^(sub)?total (\d+ )?(produk|proteksi|diskon|pengiriman)|subtotal")
+
+
 def extract_total_price(boxes: Sequence[OcrTextBox]) -> Optional[int]:
-    """Reads 'Total Pembayaran Rp...' from the checkout screen. The amount may
-    be in the same box, to the right on the same row, or just below."""
-    labels = [
-        b for b in boxes
-        if "total pembayaran" in normalize_ocr_text(b.text)
-        or "total payment" in normalize_ocr_text(b.text)
-    ]
+    """Reads the amount to pay on the checkout screen.
+
+    Shopee's bottom bar shows 'Total Rp15.140.050' (with 'Hemat Rp...' below);
+    the 'Rincian Pembayaran' section shows 'Total Pembayaran Rp...'. Lines such
+    as 'Total 1 Produk' or 'Subtotal ...' are ignored. Only complete amounts
+    ('Rp' + groups of 3 digits) are accepted, so a garbled read gives None.
+    Small amounts such as 'Rp12' are accepted too; the runner confirms them
+    with a second read before trusting them."""
+    labels = []
+    for b in boxes:
+        norm = normalize_ocr_text(b.text)
+        if not norm.startswith("total") or _TOTAL_EXCLUDE_RE.search(norm):
+            continue
+        labels.append(b)
     labels.sort(key=lambda b: -b.center_y)  # bottom bar first
     for lb in labels:
-        own = parse_rupiah(lb.text)
+        own = parse_strict_rupiah(lb.text, True)
         if own is not None:
             return own
         row_tol = max(lb.bottom - lb.top, 40) * 1.5
         same_row = [
             b for b in boxes
-            if b is not lb and abs(b.center_y - lb.center_y) <= row_tol and parse_rupiah(b.text) is not None
+            if b is not lb
+            and abs(b.center_y - lb.center_y) <= row_tol
+            and b.left >= lb.left
+            and "hemat" not in normalize_ocr_text(b.text)
+            and parse_strict_rupiah(b.text, True) is not None
         ]
         if same_row:
-            same_row.sort(key=lambda b: (b.left < lb.left, abs(b.center_x - lb.center_x)))
-            return parse_rupiah(same_row[0].text)
+            same_row.sort(key=lambda b: abs(b.left - lb.right))
+            return parse_strict_rupiah(same_row[0].text, True)
         below = [
             b for b in boxes
             if 0 <= b.top - lb.bottom <= 90
             and abs(b.center_x - lb.center_x) <= 350
-            and parse_rupiah(b.text) is not None
+            and "hemat" not in normalize_ocr_text(b.text)
+            and parse_strict_rupiah(b.text, True) is not None
         ]
         if below:
             below.sort(key=lambda b: b.top)
-            return parse_rupiah(below[0].text)
+            return parse_strict_rupiah(below[0].text, True)
     return None
+
+
+def extract_sheet_price(boxes: Sequence[OcrTextBox]) -> Optional[int]:
+    """Item price at the top of the 'Beli Sekarang' sheet (above 'Jumlah').
+    Instalment amounts below 'Jumlah' are ignored. When a crossed-out normal
+    price is shown next to the flash price, the lower one is the real price."""
+    jumlah = [b for b in boxes if normalize_ocr_text(b.text).startswith("jumlah")]
+    if not jumlah:
+        return None
+    limit = min(b.top for b in jumlah)
+    prices = [parse_strict_rupiah(b.text, True) for b in boxes if b.bottom <= limit]
+    prices = [p for p in prices if p]
+    return min(prices) if prices else None
 
 
 def match_target_box(
@@ -493,6 +569,56 @@ def ocr_grayscale(image: Any) -> Any:
     return ImageChops.darker(ImageChops.darker(r, g), b)
 
 
+def ocr_binarize(image: Any, scale: float = 1.0) -> Any:
+    """Black-on-white image for Tesseract, tuned for Shopee's UI.
+
+    Shopee's action buttons are white text on solid red/orange. Tesseract reads
+    dark text on light background best, so solid coloured blocks (found on a
+    1/8-size saturation map, which ignores thin red price text) are inverted:
+    inside them light pixels become ink, elsewhere dark pixels become ink."""
+    from PIL import Image, ImageChops, ImageFilter  # type: ignore
+
+    rgb = image.convert("RGB")
+    if scale != 1.0:
+        rgb = rgb.resize((max(1, int(rgb.width * scale)), max(1, int(rgb.height * scale))), Image.BILINEAR)
+    r, g, b = rgb.split()
+    mn = ImageChops.darker(ImageChops.darker(r, g), b)
+    mx = ImageChops.lighter(ImageChops.lighter(r, g), b)
+    sat = ImageChops.subtract(mx, mn)
+    w, h = rgb.size
+    # Saturation map on ~16 device-pixel cells: a solid button fills a cell,
+    # even big bold red text ('Rp15.140.050') covers well under half of one.
+    cell = max(4, int(round(16 * scale)))
+    small = sat.resize((max(1, w // cell), max(1, h // cell)), Image.BOX).point(lambda v: 255 if v > 110 else 0)
+    # Close the mask (fill the text holes). The edge of each button is then
+    # blanked out (neither ink rule applies there): otherwise the white rim
+    # outside or the red rim inside becomes a thick black frame, and Tesseract
+    # skips text inside a frame.
+    closed = small.filter(ImageFilter.MaxFilter(3)).filter(ImageFilter.MinFilter(3))
+    # Opening with a 5-cell window (~80 device px) drops coloured shapes that
+    # are not as tall as a button: big orange price text stays normal text.
+    closed = closed.filter(ImageFilter.MinFilter(5)).filter(ImageFilter.MaxFilter(5))
+    inner = closed.filter(ImageFilter.MinFilter(3)).resize((w, h), Image.NEAREST)
+    outer = closed.filter(ImageFilter.MaxFilter(3)).resize((w, h), Image.NEAREST)
+    dark_ink = mn.point(lambda v: 0 if v < 160 else 255)
+    light_ink = mn.point(lambda v: 0 if v > 110 else 255)
+    white = Image.new("L", (w, h), 255)
+    out = Image.composite(white, dark_ink, outer)
+    return Image.composite(light_ink, out, inner)
+
+
+# Screen bands read by OCR: (top, bottom, scale), as fractions of the height.
+# The bottom bar (all action buttons and the checkout total) is read at full
+# resolution; the rest at half resolution.
+TOP_BAND = (0.0, 0.25, 0.5)
+MIDDLE_BAND = (0.25, 0.86, 0.5)
+BOTTOM_BAR = (0.86, 1.0, 1.0)
+FULL_REGIONS = (TOP_BAND, MIDDLE_BAND, BOTTOM_BAR)
+# Quick read: everything the buy flow needs (buttons, 'Jumlah', totals, a
+# CAPTCHA in the middle), without the header and product photo.
+QUICK_REGIONS = (MIDDLE_BAND, BOTTOM_BAR)
+
+
 class OcrNotAvailableError(RuntimeError):
     pass
 
@@ -513,26 +639,24 @@ def find_tesseract_executable() -> Optional[str]:
 
 
 class ScreenOcrScanner:
-    """Reads on-screen text from the device as fast as the screen allows.
+    """Reads on-screen text from the device.
 
-    mode="auto": try the accessibility tree first; if it fails twice in a row
-    (typical on flash-sale pages with a ticking countdown) it is skipped for
-    `ui_retry_after_s` seconds and screenshots + Tesseract are used directly.
-    A UI-tree read slower than `ui_slow_ms` disables it the same way: on a
-    real Shopee page OCR (~0.5 s) then beats a 1-3 s accessibility dump.
+    mode="ocr" (default): screenshot + Tesseract, read per screen band in
+    parallel (one tesseract process per band).
+    mode="auto": try the Android accessibility tree first; it is skipped for
+    `ui_retry_after_s` after failing twice or taking longer than `ui_slow_ms`.
+    The screenshot format (RAW or PNG) is timed once and the faster one kept.
     """
 
     def __init__(
         self,
         adb_path: str = "adb",
         *,
-        mode: str = "auto",
+        mode: str = "ocr",
         ocr_scale: float = 0.5,
         ui_timeout_s: float = 1.5,
         ui_retry_after_s: float = 60.0,
         ui_slow_ms: float = 800.0,
-        fast_scale: float = 0.4,
-        fast_top_ratio: float = 0.2,
     ) -> None:
         self.adb_path = adb_path
         self.mode = mode
@@ -540,13 +664,14 @@ class ScreenOcrScanner:
         self.ui_timeout_s = ui_timeout_s
         self.ui_retry_after_s = ui_retry_after_s
         self.ui_slow_ms = ui_slow_ms
-        self.fast_scale = fast_scale
-        self.fast_top_ratio = fast_top_ratio
         self._ui_failures = 0
         self._ui_disabled_until = 0.0
         self._tess_lang: Optional[str] = None
+        self._capture_format: Optional[str] = None
+        self._pool: Optional[Any] = None
         self.last_source = ""
         self.last_read_ms = 0.0
+        self.last_detail = ""
 
     def _resolve_adb(self) -> str:
         resolved = shutil.which(self.adb_path)
@@ -572,13 +697,10 @@ class ScreenOcrScanner:
             return []
         return parse_uiautomator_xml(proc.stdout.decode("utf-8", errors="replace"))
 
-    # -- screenshot + OCR ---------------------------------------------------
-    def capture_screen_image(self, device_serial: str) -> Any:
-        try:
-            from PIL import Image  # type: ignore
-        except ImportError as exc:
-            raise OcrNotAvailableError("Pillow belum terpasang. Jalankan install-windows.bat.") from exc
-        adb_exe = self._resolve_adb()
+    # -- screenshot ---------------------------------------------------------
+    def _capture_raw(self, adb_exe: str, device_serial: str) -> Optional[Any]:
+        from PIL import Image  # type: ignore
+
         proc = subprocess.run(
             [adb_exe, "-s", device_serial, "exec-out", "screencap"],
             capture_output=True,
@@ -586,11 +708,15 @@ class ScreenOcrScanner:
             check=False,
         )
         decoded = decode_raw_screencap(proc.stdout) if proc.returncode == 0 else None
-        if decoded is not None:
-            width, height, mode, pixels = decoded
-            target_mode = "RGB" if mode == "RGBX" else "RGBA"
-            return Image.frombuffer(target_mode, (width, height), pixels, "raw", mode, 0, 1)
-        # Fallback: PNG (slower, but works on every device)
+        if decoded is None:
+            return None
+        width, height, mode, pixels = decoded
+        target_mode = "RGB" if mode == "RGBX" else "RGBA"
+        return Image.frombuffer(target_mode, (width, height), pixels, "raw", mode, 0, 1)
+
+    def _capture_png(self, adb_exe: str, device_serial: str) -> Optional[Any]:
+        from PIL import Image  # type: ignore
+
         proc = subprocess.run(
             [adb_exe, "-s", device_serial, "exec-out", "screencap", "-p"],
             capture_output=True,
@@ -598,31 +724,42 @@ class ScreenOcrScanner:
             check=False,
         )
         if proc.returncode != 0 or not proc.stdout.startswith(b"\x89PNG"):
-            err = proc.stderr.decode("utf-8", errors="replace").strip()
-            raise RuntimeError(f"Gagal mengambil tangkapan layar ADB: {err or 'output bukan gambar'}")
-        return Image.open(io.BytesIO(proc.stdout))
+            return None
+        img = Image.open(io.BytesIO(proc.stdout))
+        img.load()
+        return img
 
-    def _tesseract_lang(self, pytesseract: Any) -> str:
-        if self._tess_lang is None:
-            try:
-                langs = set(pytesseract.get_languages(config=""))
-            except Exception:
-                langs = set()
-            self._tess_lang = "ind+eng" if "ind" in langs else "eng"
-        return self._tess_lang
+    def capture_screen_image(self, device_serial: str) -> Any:
+        import importlib.util
 
-    def extract_tesseract_boxes(
-        self,
-        image: Any,
-        *,
-        scale: Optional[float] = None,
-        top_ratio: float = 0.0,
-    ) -> list[OcrTextBox]:
-        """OCR of `image`. `top_ratio` skips the top part of the screen (status
-        bar / header) to save time; box coordinates stay in device pixels."""
+        if importlib.util.find_spec("PIL") is None:
+            raise OcrNotAvailableError("Pillow belum terpasang. Jalankan install-windows.bat.")
+        adb_exe = self._resolve_adb()
+        if self._capture_format is None:
+            # First capture: time both formats and keep the faster one.
+            timings: dict[str, float] = {}
+            images: dict[str, Any] = {}
+            for fmt, fn in (("raw", self._capture_raw), ("png", self._capture_png)):
+                t0 = time.perf_counter()
+                img = fn(adb_exe, device_serial)
+                if img is not None:
+                    timings[fmt] = time.perf_counter() - t0
+                    images[fmt] = img
+            if not timings:
+                raise RuntimeError("Gagal mengambil tangkapan layar ADB (RAW dan PNG).")
+            self._capture_format = min(timings, key=lambda k: timings[k])
+            return images[self._capture_format]
+        fn = self._capture_raw if self._capture_format == "raw" else self._capture_png
+        img = fn(adb_exe, device_serial)
+        if img is None:
+            self._capture_format = None  # re-time next time
+            raise RuntimeError("Gagal mengambil tangkapan layar ADB.")
+        return img
+
+    # -- OCR ----------------------------------------------------------------
+    def _tesseract(self) -> Any:
         try:
             import pytesseract  # type: ignore
-            from PIL import Image  # type: ignore
         except ImportError as exc:
             raise OcrNotAvailableError("pytesseract / Pillow belum terpasang. Jalankan install-windows.bat.") from exc
         tess_exe = find_tesseract_executable()
@@ -631,39 +768,68 @@ class ScreenOcrScanner:
                 "tesseract.exe belum ditemukan. Jalankan install-windows.bat atau pasang UB-Mannheim.TesseractOCR."
             )
         pytesseract.pytesseract.tesseract_cmd = tess_exe
+        # Bands are OCR'd by parallel tesseract processes; without this limit
+        # each one starts a thread per CPU core and they starve each other.
+        os.environ["OMP_THREAD_LIMIT"] = "1"
+        if self._tess_lang is None:
+            try:
+                langs = set(pytesseract.get_languages(config=""))
+            except Exception:
+                langs = set()
+            self._tess_lang = "ind+eng" if "ind" in langs else "eng"
+        return pytesseract
 
-        gray = ocr_grayscale(image)
-        y_offset = 0
-        if 0 < top_ratio < 1:
-            y_offset = int(gray.height * top_ratio)
-            gray = gray.crop((0, y_offset, gray.width, gray.height))
-        scale = self.ocr_scale if scale is None else scale
-        scale = scale if 0 < scale < 1 else 1.0
-        if scale != 1.0:
-            gray = gray.resize((int(gray.width * scale), int(gray.height * scale)), Image.BILINEAR)
+    def _ocr_band(self, pytesseract: Any, image: Any, band: tuple[float, float, float]) -> list[OcrTextBox]:
+        top, bottom, scale = band
+        y0, y1 = int(image.height * top), int(image.height * bottom)
+        if y1 <= y0:
+            return []
+        prepared = ocr_binarize(image.crop((0, y0, image.width, y1)), scale)
         data = pytesseract.image_to_data(
-            gray,
-            lang=self._tesseract_lang(pytesseract),
+            prepared,
+            lang=self._tess_lang,
             config="--psm 11",
             output_type=pytesseract.Output.DICT,
         )
-        boxes = group_tesseract_words(data, scale=scale)
-        if y_offset:
-            boxes = [
-                OcrTextBox(b.text, b.confidence, b.left, b.top + y_offset, b.right, b.bottom + y_offset)
-                for b in boxes
-            ]
+        return [
+            OcrTextBox(b.text, b.confidence, b.left, b.top + y0, b.right, b.bottom + y0)
+            for b in group_tesseract_words(data, scale=scale)
+        ]
+
+    def ocr_regions(self, image: Any, regions: Sequence[tuple[float, float, float]] = FULL_REGIONS) -> list[OcrTextBox]:
+        """OCR of the given screen bands, in parallel; coordinates in device pixels."""
+        pytesseract = self._tesseract()
+        if len(regions) == 1:
+            return self._ocr_band(pytesseract, image, regions[0])
+        if self._pool is None:
+            from concurrent.futures import ThreadPoolExecutor
+
+            self._pool = ThreadPoolExecutor(max_workers=3)
+        futures = [self._pool.submit(self._ocr_band, pytesseract, image, band) for band in regions]
+        boxes: list[OcrTextBox] = []
+        for fut in futures:
+            boxes.extend(fut.result())
         return boxes
 
+    def extract_tesseract_boxes(self, image: Any) -> list[OcrTextBox]:
+        return self.ocr_regions(image, FULL_REGIONS)
+
     # -- combined -----------------------------------------------------------
-    def read_boxes(self, device_serial: str) -> list[OcrTextBox]:
+    def read_boxes(self, device_serial: str, *, quick: bool = False) -> list[OcrTextBox]:
+        """Full read (quick=False) or quick read of the middle + bottom bands."""
         t0 = time.perf_counter()
         boxes: list[OcrTextBox] = []
         source = ""
-        use_ui = self.mode in ("auto", "uiautomator") and time.monotonic() >= self._ui_disabled_until
+        detail = ""
+        use_ui = (
+            not quick
+            and self.mode in ("auto", "uiautomator")
+            and time.monotonic() >= self._ui_disabled_until
+        )
         if use_ui:
             boxes = self.capture_ui_tree_boxes(device_serial)
             ui_ms = (time.perf_counter() - t0) * 1000
+            detail = f"ui {ui_ms:.0f}ms"
             if boxes:
                 self._ui_failures = 0
                 source = "ui"
@@ -672,27 +838,26 @@ class ScreenOcrScanner:
             if self._ui_failures >= 2 or (self.mode == "auto" and ui_ms > self.ui_slow_ms):
                 self._ui_disabled_until = time.monotonic() + self.ui_retry_after_s
                 self._ui_failures = 0
-        need_ocr = self.mode == "ocr" or (
+        need_ocr = quick or self.mode == "ocr" or (
             self.mode == "auto" and (not boxes or classify_shopee_screen(boxes) == Stage.UNKNOWN)
         )
         if need_ocr:
+            t1 = time.perf_counter()
             image = self.capture_screen_image(device_serial)
-            boxes = boxes + self.extract_tesseract_boxes(image)
-            source = f"{source}+ocr" if source else "ocr"
+            t2 = time.perf_counter()
+            boxes = boxes + self.ocr_regions(image, QUICK_REGIONS if quick else FULL_REGIONS)
+            t3 = time.perf_counter()
+            name = "ocr-cepat" if quick else "ocr"
+            source = f"{source}+{name}" if source else name
+            cap = f"ambil {self._capture_format or '?'} {1000 * (t2 - t1):.0f}ms, ocr {1000 * (t3 - t2):.0f}ms"
+            detail = f"{detail}, {cap}" if detail else cap
         self.last_source = source
         self.last_read_ms = round((time.perf_counter() - t0) * 1000, 1)
+        self.last_detail = f"{source} {self.last_read_ms:.0f}ms ({detail})"
         return boxes
 
     def read_boxes_fast(self, device_serial: str) -> list[OcrTextBox]:
-        """Quick read used while a CAPTCHA is on screen: screenshot + OCR of
-        the lower 80% at reduced scale, no UI-tree dump. Enough to see whether
-        the CAPTCHA is gone and to find the bottom action button."""
-        t0 = time.perf_counter()
-        image = self.capture_screen_image(device_serial)
-        boxes = self.extract_tesseract_boxes(image, scale=self.fast_scale, top_ratio=self.fast_top_ratio)
-        self.last_source = "ocr-fast"
-        self.last_read_ms = round((time.perf_counter() - t0) * 1000, 1)
-        return boxes
+        return self.read_boxes(device_serial, quick=True)
 
     def scan_device_for_text(self, device_serial: str, target_labels: Iterable[str]) -> OcrMatchResult:
         labels = [lbl.strip() for lbl in target_labels if lbl.strip()]

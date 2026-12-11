@@ -159,6 +159,67 @@ class SafetyRulesTest(unittest.TestCase):
         self.assertEqual(extract_total_price(stacked), 15500)
         self.assertIsNone(extract_total_price([OcrTextBox("Buat Pesanan", 1.0, 0, 0, 10, 10)]))
 
+    def test_real_shopee_checkout_bar(self) -> None:
+        # Layout of a real checkout screen: 'Total 1 Produk' and 'Hemat' must
+        # not be taken for the amount to pay; 'Batal Pesanan' is never tapped.
+        boxes = [
+            OcrTextBox("Total 1 Produk", 1.0, 40, 1500, 400, 1550),
+            OcrTextBox("Rp15.929.500", 1.0, 700, 1500, 1040, 1550),
+            OcrTextBox("Total Rp15.140.050", 1.0, 300, 2200, 700, 2250),
+            OcrTextBox("Hemat Rp995.950", 1.0, 420, 2260, 700, 2300),
+            OcrTextBox("Batal Pesanan", 1.0, 40, 1800, 400, 1860),
+            OcrTextBox("Buat Pesanan", 1.0, 740, 2180, 1080, 2320),
+        ]
+        self.assertEqual(extract_total_price(boxes), 15140050)
+        self.assertEqual(classify_shopee_screen(boxes), Stage.CHECKOUT)
+        btn = find_best_box(boxes, ["Buat Pesanan"])
+        assert btn is not None
+        self.assertEqual(btn.text, "Buat Pesanan")
+        self.assertIsNone(find_best_box(boxes[:5], ["Buat Pesanan"]))
+        # Flash price without thousands group.
+        self.assertEqual(extract_total_price([OcrTextBox("Total Rp12", 1.0, 300, 2200, 700, 2250)]), 12)
+
+    def test_real_shopee_product_and_sheet(self) -> None:
+        from app.ocr_scanner import extract_sheet_price
+        product = [
+            OcrTextBox("Harga Spesial Live", 1.0, 40, 1300, 500, 1350),
+            OcrTextBox("Bel Veagan Voucher", 0.6, 560, 2240, 1040, 2290),
+            OcrTextBox("Rp15.056.550", 0.9, 620, 2300, 980, 2340),
+        ]
+        self.assertEqual(classify_shopee_screen(product), Stage.PRODUCT_PAGE)
+        self.assertIsNotNone(find_best_box(product, ["Beli Dengan Voucher"]))
+        sheet = [
+            OcrTextBox("Rp12", 1.0, 300, 1250, 500, 1320),
+            OcrTextBox("Rp15.929.500", 1.0, 520, 1260, 800, 1310),  # crossed out
+            OcrTextBox("Stok: 83", 1.0, 300, 1330, 500, 1370),
+            OcrTextBox("Jumlah", 1.0, 40, 1900, 200, 1950),
+            OcrTextBox("Rp1.254.713 x 12 bulan", 1.0, 40, 2000, 600, 2050),
+            OcrTextBox("Bell Sekarang", 0.7, 0, 2280, 1080, 2400),
+        ]
+        self.assertEqual(classify_shopee_screen(sheet), Stage.VARIANT_SHEET)
+        self.assertEqual(extract_sheet_price(sheet), 12)
+        self.assertIsNotNone(find_best_box(sheet, ["Beli Sekarang"], min_y_ratio=0.5))
+        popup = [OcrTextBox("Silakan pilih metode pembayaran", 1.0, 100, 1100, 980, 1180)]
+        self.assertEqual(classify_shopee_screen(popup), Stage.PAYMENT_REQUIRED)
+
+    def test_binarize_turns_white_on_orange_button_into_dark_text(self) -> None:
+        try:
+            from PIL import Image, ImageDraw
+        except ImportError:
+            self.skipTest("Pillow not installed")
+        from app.ocr_scanner import ocr_binarize
+        img = Image.new("RGB", (400, 300), (255, 255, 255))
+        d = ImageDraw.Draw(img)
+        d.rectangle([60, 80, 340, 220], fill=(0xEE, 0x4D, 0x2D))   # button
+        d.rectangle([180, 140, 220, 160], fill=(255, 255, 255))   # white label
+        d.rectangle([20, 20, 60, 30], fill=(30, 30, 30))          # normal dark text
+        g = ocr_binarize(img, 1.0)
+        self.assertEqual(g.getpixel((200, 150)), 0)    # label -> black
+        self.assertEqual(g.getpixel((120, 120)), 255)  # button colour -> white
+        self.assertEqual(g.getpixel((61, 81)), 255)    # no frame around the button
+        self.assertEqual(g.getpixel((40, 25)), 0)      # dark text stays dark
+        self.assertEqual(g.getpixel((10, 10)), 255)
+
     def test_decode_raw_screencap(self) -> None:
         import struct
         w, h = 4, 2

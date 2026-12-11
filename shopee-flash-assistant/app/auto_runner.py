@@ -4,8 +4,9 @@ Flow (all automatic):
   product page -> tap Beli -> variant sheet -> tap variants + Beli Sekarang
   -> checkout -> (optional price check) -> tap Buat Pesanan -> order created.
 
-Only manual step: a CAPTCHA / slider. When one appears the loop pauses,
-alerts the user, waits until it is gone, and then continues by itself.
+Only manual steps: a CAPTCHA / slider, and choosing a payment method if
+Shopee asks for one. When one appears the loop pauses, alerts the user, waits
+until it is gone, and then continues by itself.
 If Shopee asks for a ShopeePay PIN after the order, the loop stops: the PIN
 is never stored or typed by the bot.
 
@@ -27,6 +28,7 @@ from app.ocr_scanner import (
     OcrTextBox,
     Stage,
     classify_shopee_screen,
+    extract_sheet_price,
     extract_total_price,
     find_best_box,
     normalize_ocr_text,
@@ -83,7 +85,12 @@ class AutoBuyConfig:
     retap_guard_s: float = 0.8
     place_order_retap_s: float = 3.0
     max_place_order_taps: int = 3
-    max_price_retries: int = 5
+    # Price too high (flash price not live yet): reload the product this many
+    # times before giving up.
+    max_price_retries: int = 8
+    # Unrecognised screen: reload at most this many times in a row, then
+    # alert once and keep reloading only every 4x refresh_interval_s.
+    max_unknown_reloads: int = 3
     max_read_errors: int = 5
     # After "Buat Pesanan" was tapped: how long to wait for a result screen
     # before stopping (the bot never goes back to buy again by itself).
@@ -136,6 +143,7 @@ class AutoBuyRunner:
         self._captcha_s = 0.0
         self._captcha_resume_ms: list[float] = []
         self._captcha_cleared_at: Optional[float] = None
+        self.sheet_price: Optional[int] = None
 
     # ------------------------------------------------------------------ helpers
     def _since_start_ms(self) -> float:
@@ -176,6 +184,19 @@ class AutoBuyRunner:
             return False
         self._io_errors = 0
         return True
+
+    def _reload_product(self, why: str) -> bool:
+        """Re-opens the product link (falls back to BACK without a link)."""
+        if self.cfg.shopee_url:
+            ok = self._safe("buka URL", self.io.open_url, self.cfg.shopee_url)
+            self.log("REFRESH", f"Membuka ulang tautan produk ({why}).")
+            return ok
+        self.log("BACK", f"Menekan BACK ({why}).")
+        return self._safe("BACK", self.io.back)
+
+    def _detail(self) -> str:
+        detail = getattr(self.io, "last_detail", "")
+        return f" [{detail}]" if isinstance(detail, str) and detail else ""
 
     def _result(self, status: RunStatus, message: str) -> RunResult:
         elapsed = self.clock() - self._start_moment if self._start_moment else 0.0
@@ -274,6 +295,11 @@ class AutoBuyRunner:
         missing_variant_logged: set[str] = set()
         captcha_since: Optional[float] = None
         captcha_last_seen = 0.0
+        payment_since: Optional[float] = None
+        unknown_reloads = 0
+        unknown_alerted = False
+        pending_total: Optional[int] = None
+        success_ignored = False
         busy_logged = False
         order_attempted_at: Optional[float] = None
         place_taps = 0
@@ -306,12 +332,16 @@ class AutoBuyRunner:
                 now = self.clock()
                 if last_stage:
                     self._stage_timings.append((last_stage, round((now - stage_entered) * 1000, 1)))
-                self.log("STAGE", f"{last_stage or '-'} -> {stage} (t+{self._since_start_ms()} ms)")
+                self.log("STAGE", f"{last_stage or '-'} -> {stage} (t+{self._since_start_ms()} ms){self._detail()}")
                 if last_stage == Stage.VARIANT_SHEET:
                     variants_done.clear()
                 if last_stage == Stage.CHECKOUT:
                     place_taps = 0
                     unreadable_total = 0
+                    pending_total = None
+                if stage == Stage.UNKNOWN:
+                    texts = " | ".join(b.text for b in boxes[:12]) or "(tidak ada teks)"
+                    self.log("UNKNOWN_TEXT", f"Teks terbaca: {texts}")
                 last_stage, stage_entered = stage, now
 
             # --- CAPTCHA: the only manual step. Pause, alert, auto-resume. ---
@@ -334,6 +364,26 @@ class AutoBuyRunner:
                     # The fast read only sees part of the screen: confirm with a full read.
                     continue
 
+            # --- Payment method missing: second manual step, same pattern. ---
+            if stage == Stage.PAYMENT_REQUIRED:
+                if payment_since is None:
+                    payment_since = self.clock()
+                    self.io.alert("PILIH METODE PEMBAYARAN manual di HP/scrcpy (mis. Transfer Bank). Bot lanjut otomatis setelahnya.")
+                self.sleep(0.05)
+                continue
+            if payment_since is not None:
+                paused = self.clock() - payment_since
+                deadline += paused
+                payment_since = None
+                # Shopee refused the order because no method was chosen, so no
+                # order exists yet: "Buat Pesanan" may be tapped again.
+                order_attempted_at = None
+                place_taps = 0
+                self.log("PAYMENT_SELECTED", f"Metode pembayaran dipilih ({paused:.1f} detik). Melanjutkan otomatis.")
+
+            if stage != Stage.UNKNOWN:
+                unknown_reloads = 0
+
             if stage == Stage.BUSY:
                 if not busy_logged:
                     self.log("BUSY", "Antrean/server padat - menunggu tanpa mengetuk.")
@@ -342,7 +392,14 @@ class AutoBuyRunner:
                 continue
             busy_logged = False
 
-            if stage == Stage.ORDER_SUCCESS:
+            if stage == Stage.ORDER_SUCCESS and order_attempted_at is None:
+                # A leftover success/payment page from an earlier order: this
+                # run did not create it. Reload the product instead.
+                if not success_ignored:
+                    self.log("IGNORED", "Layar pesanan lama terlihat sebelum Buat Pesanan ditekan - diabaikan.")
+                    success_ignored = True
+                stage = Stage.UNKNOWN
+            elif stage == Stage.ORDER_SUCCESS:
                 return self._result(RunStatus.ORDER_PLACED, "Pesanan berhasil dibuat. Cek & selesaikan pembayaran di aplikasi Shopee.")
 
             # After "Buat Pesanan" the bot only finishes this checkout; it never
@@ -376,6 +433,10 @@ class AutoBuyRunner:
             if stage == Stage.CHECKOUT:
                 if cfg.max_total_price:
                     total = extract_total_price(boxes)
+                    if total is not None and self.sheet_price and total < self.sheet_price * 0.5:
+                        # Cannot be cheaper than the item itself: a misread.
+                        self.log("TOTAL_SUSPECT", f"Total Rp{total:,} jauh di bawah harga barang Rp{self.sheet_price:,} - dibaca ulang.")
+                        total = None
                     if total is None:
                         unreadable_total += 1
                         if unreadable_total >= 6:
@@ -388,9 +449,18 @@ class AutoBuyRunner:
                         self.log("PRICE_TOO_HIGH", f"Total Rp{total:,} > batas Rp{cfg.max_total_price:,} (percobaan {price_retries}).")
                         if price_retries > cfg.max_price_retries:
                             return self._result(RunStatus.PRICE_LIMIT, f"Total Rp{total:,} melebihi batas Rp{cfg.max_total_price:,}.")
-                        self._safe("BACK", self.io.back)  # back to product; flash price may not be live yet
-                        self.sleep(0.3)
+                        # Flash price may not be live yet: reload the product.
+                        self._reload_product("harga belum harga flash sale")
+                        last_refresh = self.clock()
+                        pending_total = None
+                        self.sleep(0.1)
                         continue
+                    if total < 1000 and pending_total != total:
+                        # Tiny amounts ('Rp12') have no thousands group, so a
+                        # cut-off read looks the same: confirm with one more read.
+                        pending_total = total
+                        continue
+                    unreadable_total = 0
                 if not cfg.auto_place_order:
                     self.io.alert("Checkout siap - tekan Buat Pesanan manual.")
                     return self._result(RunStatus.CHECKOUT_READY, "Halaman checkout siap (klik Buat Pesanan otomatis dimatikan).")
@@ -415,6 +485,24 @@ class AutoBuyRunner:
                 continue
 
             if stage == Stage.VARIANT_SHEET:
+                sheet_price = extract_sheet_price(boxes)
+                if sheet_price is not None:
+                    self.sheet_price = sheet_price
+                if (
+                    cfg.max_total_price
+                    and sheet_price is not None
+                    and sheet_price > cfg.max_total_price * 1.1
+                ):
+                    # The item alone costs more than the limit: the flash price
+                    # is not live yet. Reload now instead of going to checkout.
+                    price_retries += 1
+                    self.log("PRICE_TOO_HIGH", f"Harga barang Rp{sheet_price:,} > batas Rp{cfg.max_total_price:,} (percobaan {price_retries}).")
+                    if price_retries > cfg.max_price_retries:
+                        return self._result(RunStatus.PRICE_LIMIT, f"Harga Rp{sheet_price:,} melebihi batas Rp{cfg.max_total_price:,}.")
+                    self._reload_product("harga belum harga flash sale")
+                    last_refresh = self.clock()
+                    self.sleep(0.1)
+                    continue
                 for label in cfg.variant_labels:
                     key = normalize_ocr_text(label)
                     if key in variants_done:
@@ -448,8 +536,18 @@ class AutoBuyRunner:
             # Only reload after the screen stayed quiet (no tap, no reload) for a
             # while: right after a tap an unknown screen is usually just loading.
             quiet_for = self.clock() - max(last_refresh, self._last_any_tap)
-            if cfg.shopee_url and quiet_for >= cfg.refresh_interval_s:
-                self._safe("buka URL", self.io.open_url, cfg.shopee_url)
+            interval = cfg.refresh_interval_s
+            if stage == Stage.UNKNOWN and unknown_reloads >= cfg.max_unknown_reloads:
+                if not unknown_alerted:
+                    unknown_alerted = True
+                    self.io.alert(
+                        "Layar tidak dikenali setelah beberapa kali muat ulang - cek HP. "
+                        "Lihat log UNKNOWN_TEXT untuk teks yang terbaca."
+                    )
+                interval *= 4
+            if cfg.shopee_url and quiet_for >= interval:
+                self._reload_product(f"layar {stage}")
                 last_refresh = self.clock()
-                self.log("REFRESH", f"Membuka ulang tautan produk (layar {stage}).")
+                if stage == Stage.UNKNOWN:
+                    unknown_reloads += 1
             self.sleep(0.1)

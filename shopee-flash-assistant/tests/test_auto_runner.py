@@ -49,6 +49,8 @@ class FakeShopee:
         loading_reads: int = 0,
         fast_read_s: Optional[float] = None,
         hang_after_order: bool = False,
+        price_live_at: Optional[float] = None,
+        payment_popup_reads: int = 0,
     ) -> None:
         self.clock = clock
         self.sale_start = sale_start
@@ -71,6 +73,9 @@ class FakeShopee:
         self.loading = 0
         self.hang_after_order = hang_after_order
         self.fast_reads = 0
+        self.price_live_at = price_live_at
+        self.payment_popup_reads = payment_popup_reads
+        self.popup_left = 0
         if fast_read_s is not None:
             self.fast_read_s = fast_read_s
             self.read_screen_fast = self._read_fast  # type: ignore[method-assign]
@@ -99,7 +104,11 @@ class FakeShopee:
         if self.screen == "blank":
             return []
         if self.screen == "sheet":
-            return [title, HITAM, PUTIH, box("Jumlah", 60, 1900, 260, 1960), SHEET_BTN]
+            price = "Rp10.000"
+            if self.price_live_at is not None:
+                live = self.clock.time() >= self.price_live_at
+                price = "Rp12" if live else "Rp15.056.550"
+            return [title, box(price, 300, 1250, 700, 1320), HITAM, PUTIH, box("Jumlah", 60, 1900, 260, 1960), SHEET_BTN]
         if self.screen == "captcha":
             self.captcha_reads -= 1
             if self.captcha_reads <= 0:
@@ -113,6 +122,11 @@ class FakeShopee:
                 box(f"Rp{total:,}".replace(",", "."), 300, 2280, 700, 2320),
                 ORDER_BTN,
             ]
+        if self.screen == "payment":
+            self.popup_left -= 1
+            if self.popup_left <= 0:
+                self.screen = "checkout"  # user picked a payment method
+            return [box("Silakan pilih metode pembayaran", 100, 1100, 980, 1180), box("OK", 480, 1300, 600, 1360)]
         if self.screen == "pin":
             return [box("Masukkan PIN ShopeePay", 100, 400, 980, 480)]
         if self.screen == "done":
@@ -137,6 +151,10 @@ class FakeShopee:
                 self.checkout_visits += 1
                 self.screen = "captcha" if self.captcha_reads else "checkout"
         elif self.screen == "checkout" and hit(ORDER_BTN):
+            if self.payment_popup_reads:
+                self.popup_left, self.payment_popup_reads = self.payment_popup_reads, 0
+                self.screen = "payment"
+                return
             self.orders += 1
             self.screen = "pin" if self.pin_after_order else "done"
             if self.hang_after_order:
@@ -154,6 +172,7 @@ class FakeShopee:
         self.urls_opened += 1
         self.clock.sleep(0.5)
         self.screen = "product"
+        self.selected.clear()
 
     def alert(self, message: str) -> None:
         self.alerts.append(message)
@@ -218,13 +237,69 @@ class AutoRunnerTest(unittest.TestCase):
         self.assertEqual(shop.orders, 1)
         self.assertEqual(shop.urls_opened, 0)
 
-    def test_price_above_limit_goes_back_and_retries(self) -> None:
+    def test_price_above_limit_reloads_product_and_retries(self) -> None:
         clock = FakeClock()
         shop = FakeShopee(clock, clock.time(), totals=[50_000, 50_000, 12_000])
         result = make(clock, shop, max_total_price=15_000).run()
         self.assertEqual(result.status, RunStatus.ORDER_PLACED, result.message)
-        self.assertEqual(shop.backs, 2)
+        self.assertEqual(shop.urls_opened, 2)
         self.assertEqual(shop.orders, 1)
+
+    def test_high_sheet_price_reloads_before_checkout(self) -> None:
+        # Product opened just before 12:00: the sheet still shows the normal
+        # price. The bot must reload instead of going to checkout.
+        clock = FakeClock()
+        shop = FakeShopee(clock, clock.time(), price_live_at=clock.time() + 3, totals=[80_512])
+        result = make(clock, shop, max_total_price=100_000).run()
+        self.assertEqual(result.status, RunStatus.ORDER_PLACED, result.message)
+        self.assertGreaterEqual(shop.urls_opened, 1)
+        self.assertEqual(shop.checkout_visits, 1)
+        self.assertEqual(shop.orders, 1)
+
+    def test_tiny_total_is_confirmed_then_ordered(self) -> None:
+        clock = FakeClock()
+        shop = FakeShopee(clock, clock.time(), price_live_at=clock.time(), totals=[12])
+        result = make(clock, shop, max_total_price=100_000).run()
+        self.assertEqual(result.status, RunStatus.ORDER_PLACED, result.message)
+
+    def test_total_far_below_item_price_is_not_trusted(self) -> None:
+        # Sheet showed Rp10.000, checkout "total" reads Rp12 (cut-off read).
+        clock = FakeClock()
+        shop = FakeShopee(clock, clock.time(), totals=[12])
+        result = make(clock, shop, max_total_price=15_000).run()
+        self.assertEqual(result.status, RunStatus.ERROR)
+        self.assertEqual(shop.orders, 0)
+
+    def test_payment_method_popup_is_manual_then_resumes(self) -> None:
+        clock = FakeClock()
+        shop = FakeShopee(clock, clock.time(), payment_popup_reads=5)
+        logs: list[tuple[str, str]] = []
+        config = AutoBuyConfig(shopee_url=URL, variant_labels=("Hitam",))
+        runner = AutoBuyRunner(shop, config, lambda e, m: logs.append((e, m)), clock=clock.time, sleep=clock.sleep)
+        result = runner.run()
+        self.assertEqual(result.status, RunStatus.ORDER_PLACED, result.message)
+        self.assertEqual(shop.orders, 1)
+        self.assertEqual(len([a for a in shop.alerts if "PEMBAYARAN" in a]), 1)
+        self.assertIn("PAYMENT_SELECTED", [e for e, _ in logs])
+        self.assertFalse(any(screen == "payment" for _, screen in shop.taps))
+
+    def test_old_order_page_is_ignored_before_place_order(self) -> None:
+        clock = FakeClock()
+        shop = FakeShopee(clock, clock.time(), start_screen="done")
+        result = make(clock, shop).run()
+        self.assertEqual(result.status, RunStatus.ORDER_PLACED, result.message)
+        self.assertEqual(shop.orders, 1)
+        self.assertEqual(shop.urls_opened, 1)
+
+    def test_unknown_screen_reloads_are_limited(self) -> None:
+        clock = FakeClock()
+        shop = FakeShopee(clock, clock.time(), start_screen="blank")
+        shop.open_url = lambda url: setattr(shop, "urls_opened", shop.urls_opened + 1)  # type: ignore[method-assign]
+        result = make(clock, shop, max_runtime_s=30).run()
+        self.assertEqual(result.status, RunStatus.TIMEOUT)
+        # 3 quick reloads, then one every 10 s instead of every 2.5 s.
+        self.assertLessEqual(shop.urls_opened, 6)
+        self.assertEqual(len([a for a in shop.alerts if "tidak dikenali" in a]), 1)
 
     def test_price_limit_never_places_order(self) -> None:
         clock = FakeClock()
