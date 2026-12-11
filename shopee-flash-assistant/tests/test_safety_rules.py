@@ -220,6 +220,46 @@ class SafetyRulesTest(unittest.TestCase):
         self.assertEqual(g.getpixel((40, 25)), 0)      # dark text stays dark
         self.assertEqual(g.getpixel((10, 10)), 255)
 
+    def test_waits_for_new_screen_after_tap(self) -> None:
+        try:
+            from PIL import Image
+        except ImportError:
+            self.skipTest("Pillow not installed")
+        from app.ocr_scanner import ScreenOcrScanner, screen_thumb
+
+        old = Image.new("RGB", (108, 240), (255, 255, 255))
+        moving = Image.new("RGB", (108, 240), (255, 255, 255))
+        moving.paste((240, 80, 40), (0, 200, 108, 240))  # sheet sliding in
+        new = Image.new("RGB", (108, 240), (255, 255, 255))
+        new.paste((240, 80, 40), (0, 120, 108, 240))     # sheet in place
+        frames = [old, old, moving, new, new, new]
+        scanner = ScreenOcrScanner()
+
+        def fake_capture(_serial: str) -> object:
+            scanner.last_capture_ms = 30.0
+            return frames.pop(0) if len(frames) > 1 else frames[0]
+
+        scanner.capture_screen_image = fake_capture  # type: ignore[method-assign]
+        image, captures = scanner._capture_after_change("X", screen_thumb(old), 1.0)
+        self.assertIs(image, new)
+        self.assertGreaterEqual(captures, 3)
+        # Without a tap hint: one capture, no waiting.
+        frames[:] = [old, new]
+        image, captures = scanner._capture_after_change("X", None, 1.0)
+        self.assertIs(image, old)
+        self.assertEqual(captures, 0)
+
+    def test_scrcpy_window_geometry_and_wm_size(self) -> None:
+        from app.ocr_scanner import parse_wm_size
+        from app.window_capture import fit_content_rect
+
+        self.assertEqual(fit_content_rect(410, 934, 1080, 2460), (0, 0, 410, 934))
+        # Window made wider than the phone: black bars left and right.
+        self.assertEqual(fit_content_rect(600, 934, 1080, 2460), (95, 0, 410, 934))
+        self.assertEqual(parse_wm_size("Physical size: 1080x2460\n"), (1080, 2460))
+        self.assertEqual(parse_wm_size("Physical size: 1080x2460\nOverride size: 720x1640\n"), (720, 1640))
+        self.assertIsNone(parse_wm_size("error"))
+
     def test_decode_raw_screencap(self) -> None:
         import struct
         w, h = 4, 2

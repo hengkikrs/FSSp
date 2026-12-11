@@ -21,7 +21,7 @@ Setelah selesai, log `SPEED` menampilkan waktu sampai *Buat Pesanan*, lama CAPTC
 5. Isi pengaturan:
    - **Variasi** (opsional): tulis persis seperti di Shopee, misal `Hitam, XL`.
    - **Jam mulai flash sale**: `HH:MM:SS`. Kosongkan untuk langsung mulai.
-   - **Batas total harga (Rp)**: sangat disarankan. Bot memeriksa harga dua kali: harga barang di lembar *Beli Sekarang* dan *Total* di halaman checkout. Jika lebih mahal (harga flash sale belum aktif), bot memuat ulang produk dan mencoba lagi (maks. 8 kali). Bot tidak pernah membuat pesanan di atas batas ini. Total = harga barang + ongkir + biaya layanan + *Proteksi Gadget* (jika dicentang), jadi beri ruang untuk biaya tersebut.
+   - **Batas total harga (Rp)**: wajib untuk auto beli sungguhan (boleh kosong di Mode uji). Bot memeriksa harga dua kali: harga barang di lembar *Beli Sekarang* dan *Total* di halaman checkout. Jika lebih mahal (harga flash sale belum aktif), bot memuat ulang produk dan mencoba lagi (maks. 8 kali). Bot tidak pernah membuat pesanan di atas batas ini. Total = harga barang + ongkir + biaya layanan + *Proteksi Gadget* (jika dicentang), jadi beri ruang untuk biaya tersebut.
    - **Mode uji**: bot menjalankan semua langkah tapi berhenti tepat sebelum *Buat Pesanan*. Coba ini dulu.
 6. Klik **3. Tes Baca Layar** untuk memastikan tombol terbaca, lalu **4. MULAI AUTO BELI**.
 
@@ -31,6 +31,14 @@ Setelah selesai, log `SPEED` menampilkan waktu sampai *Buat Pesanan*, lama CAPTC
 - Centang **Muat ulang produk tepat saat mulai**: halaman yang dibuka sebelum 12:00 bisa masih menampilkan harga lama.
 - Pilih **metode pembayaran** (mis. Transfer Bank) di aplikasi Shopee sebelum sale. Jika Shopee tetap meminta memilih metode, bot berbunyi dan menunggu Anda memilihnya, lalu lanjut sendiri.
 - Coba dulu dengan **Mode uji** sebelum jam 12:00.
+- Biarkan **jendela scrcpy terlihat** (tidak diminimalkan, tidak tertutup jendela lain, lebar minimal ±250 px). Bot membaca layar dari jendela itu (~30 ms). Jika tidak bisa, bot memakai `adb screencap` (0,5-3 detik per baca); log `STAGE` menampilkan sumber yang dipakai (`ambil scrcpy` atau `ambil png/raw`).
+
+### Standby di halaman checkout
+Anda boleh membuka halaman checkout (*Buat Pesanan*) sebelum 12:00 lalu menekan **MULAI AUTO BELI**. Bot mengenali posisi ini (log `CHECKOUT_STANDBY`) dan tidak memuat ulang produk saat mulai. Tepat jam 12:00 bot membaca *Total*:
+- jika total sudah ≤ batas harga, bot langsung menekan *Buat Pesanan*;
+- jika masih harga normal, bot memuat ulang produk dan menjalankan alur biasa.
+
+Halaman checkout yang dibuka sebelum sale biasanya menampilkan harga yang dihitung saat halaman dibuka, jadi belum tentu berubah sendiri menjadi harga flash sale. Batas harga menjamin bot tidak pernah memesan di harga normal. Uji dulu pada flash sale biasa (Mode uji) untuk melihat apakah total di checkout Anda berubah sendiri.
 
 Sebelum jam mulai, bot membaca layar beberapa kali untuk mengingat posisi tombol *Beli*. Tepat pada jam mulai, bot langsung mengetuk posisi itu tanpa perlu membaca layar lagi.
 
@@ -39,7 +47,9 @@ Bot **tidak pernah menyimpan atau mengetik PIN ShopeePay**, kata sandi, atau OTP
 
 ## Kecepatan
 - **Tap**: lewat satu `adb shell` yang tetap terbuka. Tidak ada lagi proses `adb.exe` baru dan cek `adb devices` di setiap tap.
-- **Baca layar**: mode `ocr` (bawaan) mengambil screenshot RAW lalu membaca 3 bagian layar (atas, tengah, bar bawah) secara paralel dengan Tesseract: sekitar 0,3 detik per baca. Mode `auto`/`uiautomator` tersedia di config, tetapi UI tree aplikasi Shopee sering lambat atau kosong.
+- **Ambil gambar layar**: disalin dari jendela scrcpy (~30-70 ms). Cadangan: `adb screencap` RAW/PNG (0,5-3 detik), diukur saat pemanasan sebelum sale, bukan saat sale dimulai.
+- **Setelah tap**: bot menunggu sampai layar benar-benar berganti (dan animasi lembar *Beli Sekarang* selesai) sebelum membaca, sehingga tidak membaca layar lama atau mengetuk dua kali.
+- **Baca layar**: mode `ocr` (bawaan) membaca 3 bagian layar (atas, tengah, bar bawah) secara paralel dengan Tesseract: sekitar 0,3 detik per baca. Mode `auto`/`uiautomator` tersedia di config, tetapi UI tree aplikasi Shopee sering lambat atau kosong.
 - **Tesseract**:
   - membaca gambar setengah resolusi, `--psm 11`, bahasa `ind+eng`;
   - tombol merah/oranye (*Beli Dengan Voucher*, *Beli Sekarang*, *Buat Pesanan*) dibalik warnanya dulu sehingga tulisan putihnya terbaca;

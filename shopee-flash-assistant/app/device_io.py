@@ -2,7 +2,7 @@
 screen reading via ADB (UI tree / screenshot + Tesseract), input via rust-executor."""
 from __future__ import annotations
 
-from typing import Callable
+from typing import Callable, Optional
 
 from app.ocr_scanner import OcrTextBox, ScreenOcrScanner
 from app.rust_client import RustIpcClient
@@ -22,6 +22,7 @@ class AdbDeviceIO:
         self.ipc = ipc
         self.session_id = session_id
         self.on_alert = on_alert
+        self._changed_from: Optional[object] = None
 
     def _send(self, action: str, **kwargs: object) -> dict:
         resp = self.ipc.send(
@@ -39,11 +40,23 @@ class AdbDeviceIO:
         """How the last screen read was done (source, ms) - shown in the log."""
         return getattr(self.scanner, "last_detail", "")
 
+    def warm_up(self) -> str:
+        return self.scanner.warm_up(self.serial)
+
+    def expect_change(self) -> None:
+        """Called right after a tap that opens another screen: the next read
+        waits until the screen differs from the one before the tap."""
+        self._changed_from = self.scanner.last_thumb
+
+    def _take_changed_from(self) -> Optional[object]:
+        changed_from, self._changed_from = self._changed_from, None
+        return changed_from
+
     def read_screen(self) -> list[OcrTextBox]:
-        return self.scanner.read_boxes(self.serial)
+        return self.scanner.read_boxes(self.serial, changed_from=self._take_changed_from())
 
     def read_screen_fast(self) -> list[OcrTextBox]:
-        return self.scanner.read_boxes_fast(self.serial)
+        return self.scanner.read_boxes(self.serial, quick=True, changed_from=self._take_changed_from())
 
     def tap(self, x: int, y: int) -> None:
         self._send("dispatch_user_approved_action", user_triggered=True, tap_x=x, tap_y=y)

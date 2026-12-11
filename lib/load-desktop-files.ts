@@ -168,6 +168,13 @@ const REAL_FILE_MANIFEST: Array<Omit<BlueprintFile, 'content'>> = [
     summaryEn: 'Connects the auto-buy engine to a real phone (ADB screen reading + taps via rust-executor).',
   },
   {
+    path: 'app/window_capture.py',
+    language: 'python',
+    layer: 'python',
+    summaryId: 'Mengambil gambar layar HP dari jendela scrcpy (~30 ms) sebagai pengganti adb screencap.',
+    summaryEn: 'Grabs the phone screen from the scrcpy window (~30 ms) instead of adb screencap.',
+  },
+  {
     path: 'tests/test_auto_runner.py',
     language: 'python',
     layer: 'tests',

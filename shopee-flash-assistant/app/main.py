@@ -29,6 +29,7 @@ from app.session_manager import (
     validate_shopee_url,
 )
 from app.state import AssistantState
+from app.window_capture import ScrcpyWindowCapture
 
 SHOPEE_FLASH_SALE_URL = "https://shopee.co.id/flash_sale"
 BASE_DIR = Path(__file__).resolve().parent.parent
@@ -125,6 +126,8 @@ def main() -> int:
         adb_exe,
         mode=str(screen_cfg.get("mode", "ocr")),
         ocr_scale=float(screen_cfg.get("ocr_scale", 0.5)),
+        capture=str(screen_cfg.get("capture", "auto")),
+        window_capture=ScrcpyWindowCapture(),
     )
     audit = AuditLogger(str(BASE_DIR / "logs" / "audit.jsonl"))
     bridge = Bridge()
@@ -380,6 +383,12 @@ def main() -> int:
         buy_labels = parse_target_labels(buy_labels_input.text())
         if not buy_labels:
             issues.append("Teks tombol beli wajib diisi.")
+        max_total = parse_rupiah_input(max_price_input.text())
+        if auto_order_check.isChecked() and not dry_run_check.isChecked() and not max_total:
+            issues.append(
+                "Isi 'Batas total harga' untuk auto beli sungguhan, supaya bot tidak pernah "
+                "menekan Buat Pesanan pada harga normal (contoh: 150000)."
+            )
         if issues:
             append_ui_log("VALIDATION_FAILED", "; ".join(issues))
             return
@@ -413,7 +422,7 @@ def main() -> int:
             buy_labels=tuple(buy_labels),
             variant_labels=tuple(parse_target_labels(variant_input.text())),
             auto_place_order=auto_order_check.isChecked(),
-            max_total_price=parse_rupiah_input(max_price_input.text()),
+            max_total_price=max_total,
             start_at=start_at,
             early_ms=early_ms_spin.value(),
             refresh_on_start=refresh_check.isChecked(),

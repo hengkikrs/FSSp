@@ -638,6 +638,39 @@ def find_tesseract_executable() -> Optional[str]:
     return None
 
 
+def screen_thumb(image: Any) -> Any:
+    """Tiny grayscale copy used to notice that the screen changed."""
+    from PIL import Image  # type: ignore
+
+    return image.convert("L").resize((24, 54), Image.BOX)
+
+
+def thumb_diff(a: Any, b: Any) -> float:
+    """Mean absolute difference (0-255) between two thumbnails."""
+    from PIL import ImageChops, ImageStat  # type: ignore
+
+    if a is None or b is None or a.size != b.size:
+        return 255.0
+    return float(ImageStat.Stat(ImageChops.difference(a, b)).mean[0])
+
+
+# A new screen, sheet or popup changes the thumbnail by far more than this;
+# a highlighted variant or a blinking cursor by less.
+SCREEN_CHANGED_DIFF = 6.0
+SCREEN_STABLE_DIFF = 1.5
+FAST_CAPTURE_MS = 150.0
+
+
+def parse_wm_size(output: str) -> Optional[tuple[int, int]]:
+    """`adb shell wm size` -> (width, height); an override size wins."""
+    found: dict[str, tuple[int, int]] = {}
+    for line in output.splitlines():
+        m = re.search(r"(physical|override) size:\s*(\d+)x(\d+)", line, re.I)
+        if m:
+            found[m.group(1).lower()] = (int(m.group(2)), int(m.group(3)))
+    return found.get("override") or found.get("physical")
+
+
 class ScreenOcrScanner:
     """Reads on-screen text from the device.
 
@@ -646,6 +679,10 @@ class ScreenOcrScanner:
     mode="auto": try the Android accessibility tree first; it is skipped for
     `ui_retry_after_s` after failing twice or taking longer than `ui_slow_ms`.
     The screenshot format (RAW or PNG) is timed once and the faster one kept.
+
+    capture="auto" (default): copy the screen from the scrcpy mirror window
+    when it is visible (~30 ms), else `adb screencap` (0.5-3 s).
+    capture="adb": always `adb screencap`.
     """
 
     def __init__(
@@ -657,6 +694,8 @@ class ScreenOcrScanner:
         ui_timeout_s: float = 1.5,
         ui_retry_after_s: float = 60.0,
         ui_slow_ms: float = 800.0,
+        capture: str = "auto",
+        window_capture: Optional[Any] = None,
     ) -> None:
         self.adb_path = adb_path
         self.mode = mode
@@ -669,6 +708,12 @@ class ScreenOcrScanner:
         self._tess_lang: Optional[str] = None
         self._capture_format: Optional[str] = None
         self._pool: Optional[Any] = None
+        self.capture = capture
+        self.window_capture = window_capture
+        self._device_sizes: dict[str, tuple[int, int]] = {}
+        self.last_capture_source = ""
+        self.last_capture_ms = 0.0
+        self.last_thumb: Optional[Any] = None
         self.last_source = ""
         self.last_read_ms = 0.0
         self.last_detail = ""
@@ -729,11 +774,52 @@ class ScreenOcrScanner:
         img.load()
         return img
 
+    def device_size(self, device_serial: str) -> Optional[tuple[int, int]]:
+        """Screen size in tap coordinates (cached per device)."""
+        if device_serial in self._device_sizes:
+            return self._device_sizes[device_serial]
+        try:
+            proc = subprocess.run(
+                [self._resolve_adb(), "-s", device_serial, "shell", "wm", "size"],
+                capture_output=True,
+                timeout=5,
+                check=False,
+            )
+            size = parse_wm_size(proc.stdout.decode("utf-8", errors="replace"))
+        except (OSError, subprocess.TimeoutExpired):
+            size = None
+        if size:
+            self._device_sizes[device_serial] = size
+        return size
+
+    def _grab_window(self, device_serial: str) -> Optional[Any]:
+        if self.capture not in ("auto", "scrcpy") or self.window_capture is None:
+            return None
+        size = self.device_size(device_serial)
+        if size is None:
+            return None
+        return self.window_capture.grab(size)
+
     def capture_screen_image(self, device_serial: str) -> Any:
         import importlib.util
 
         if importlib.util.find_spec("PIL") is None:
             raise OcrNotAvailableError("Pillow belum terpasang. Jalankan install-windows.bat.")
+        t0 = time.perf_counter()
+        img = self._grab_window(device_serial)
+        if img is not None:
+            self.last_capture_source = "scrcpy"
+        else:
+            img = self._capture_adb(device_serial)
+            self._device_sizes.setdefault(device_serial, img.size)
+            self.last_capture_source = self._capture_format or "adb"
+            problem = getattr(self.window_capture, "last_problem", "")
+            if self.capture in ("auto", "scrcpy") and problem:
+                self.last_capture_source += f" - scrcpy: {problem}"
+        self.last_capture_ms = (time.perf_counter() - t0) * 1000
+        return img
+
+    def _capture_adb(self, device_serial: str) -> Any:
         adb_exe = self._resolve_adb()
         if self._capture_format is None:
             # First capture: time both formats and keep the faster one.
@@ -815,8 +901,55 @@ class ScreenOcrScanner:
         return self.ocr_regions(image, FULL_REGIONS)
 
     # -- combined -----------------------------------------------------------
-    def read_boxes(self, device_serial: str, *, quick: bool = False) -> list[OcrTextBox]:
-        """Full read (quick=False) or quick read of the middle + bottom bands."""
+    def _capture_after_change(
+        self, device_serial: str, changed_from: Optional[Any], timeout_s: float
+    ) -> tuple[Any, int]:
+        """Captures the screen. With `changed_from` (the thumbnail from before a
+        tap) it first waits, up to `timeout_s`, until the screen differs from
+        it and, with a fast capture source, until an animation has settled:
+        OCR of the old screen or of a sliding sheet would give wrong taps."""
+        image = self.capture_screen_image(device_serial)
+        thumb = screen_thumb(image)
+        captures = 0
+        if changed_from is not None:
+            deadline = time.perf_counter() + timeout_s
+            while thumb_diff(thumb, changed_from) < SCREEN_CHANGED_DIFF and time.perf_counter() < deadline:
+                image = self.capture_screen_image(device_serial)
+                thumb = screen_thumb(image)
+                captures += 1
+            settle_until = time.perf_counter() + 0.6
+            while self.last_capture_ms < FAST_CAPTURE_MS and time.perf_counter() < settle_until:
+                nxt = self.capture_screen_image(device_serial)
+                nthumb = screen_thumb(nxt)
+                captures += 1
+                image, stable = nxt, thumb_diff(nthumb, thumb) < SCREEN_STABLE_DIFF
+                thumb = nthumb
+                if stable:
+                    break
+        self.last_thumb = thumb
+        return image, captures
+
+    def warm_up(self, device_serial: str) -> str:
+        """First capture + OCR before the sale: picks the capture method and
+        starts Tesseract once, so the first read at the start time is fast."""
+        if self._capture_format is None:
+            # Also time the ADB screenshot formats now, so a fallback from the
+            # scrcpy window during the sale does not pay for it.
+            self._device_sizes.setdefault(device_serial, self._capture_adb(device_serial).size)
+        self.device_size(device_serial)
+        self.read_boxes(device_serial)
+        return self.last_detail
+
+    def read_boxes(
+        self,
+        device_serial: str,
+        *,
+        quick: bool = False,
+        changed_from: Optional[Any] = None,
+        change_timeout_s: float = 1.5,
+    ) -> list[OcrTextBox]:
+        """Full read (quick=False) or quick read of the middle + bottom bands.
+        `changed_from`: see _capture_after_change."""
         t0 = time.perf_counter()
         boxes: list[OcrTextBox] = []
         source = ""
@@ -843,13 +976,15 @@ class ScreenOcrScanner:
         )
         if need_ocr:
             t1 = time.perf_counter()
-            image = self.capture_screen_image(device_serial)
+            image, waited = self._capture_after_change(device_serial, changed_from, change_timeout_s)
             t2 = time.perf_counter()
             boxes = boxes + self.ocr_regions(image, QUICK_REGIONS if quick else FULL_REGIONS)
             t3 = time.perf_counter()
             name = "ocr-cepat" if quick else "ocr"
             source = f"{source}+{name}" if source else name
-            cap = f"ambil {self._capture_format or '?'} {1000 * (t2 - t1):.0f}ms, ocr {1000 * (t3 - t2):.0f}ms"
+            cap = f"ambil {self.last_capture_source} {1000 * (t2 - t1):.0f}ms, ocr {1000 * (t3 - t2):.0f}ms"
+            if waited:
+                cap += f", tunggu layar berubah {waited}x"
             detail = f"{detail}, {cap}" if detail else cap
         self.last_source = source
         self.last_read_ms = round((time.perf_counter() - t0) * 1000, 1)

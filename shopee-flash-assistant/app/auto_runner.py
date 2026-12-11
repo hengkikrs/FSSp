@@ -39,6 +39,9 @@ class DeviceIO(Protocol):
     def read_screen(self) -> list[OcrTextBox]: ...
     # Optional: `read_screen_fast()` - a cheaper, partial read used while a
     # CAPTCHA is on screen. Falls back to read_screen() when absent.
+    # Optional: `warm_up()` - called once before waiting for the start time.
+    # Optional: `expect_change()` - called after a tap that opens another
+    # screen, so the next read can wait for the new screen.
     def tap(self, x: int, y: int) -> None: ...
     def back(self) -> None: ...
     def open_url(self, url: str) -> None: ...
@@ -81,8 +84,9 @@ class AutoBuyConfig:
     max_runtime_s: float = 180.0
     stop_on_sold_out: bool = True
     dry_run: bool = False
-    # Do not tap the same button again within this window (screen may lag).
-    retap_guard_s: float = 0.8
+    # Do not tap the same button again within this window (screen may lag;
+    # a second tap could land on the sheet/page that is just opening).
+    retap_guard_s: float = 1.5
     place_order_retap_s: float = 3.0
     max_place_order_taps: int = 3
     # Price too high (flash price not live yet): reload the product this many
@@ -144,12 +148,20 @@ class AutoBuyRunner:
         self._captcha_resume_ms: list[float] = []
         self._captcha_cleared_at: Optional[float] = None
         self.sheet_price: Optional[int] = None
+        self._prescan_stage = ""
 
     # ------------------------------------------------------------------ helpers
     def _since_start_ms(self) -> float:
         return round((self.clock() - self._start_moment) * 1000, 1)
 
-    def _tap(self, box: OcrTextBox, what: str, *, guard_s: Optional[float] = None) -> bool:
+    def _tap(
+        self,
+        box: OcrTextBox,
+        what: str,
+        *,
+        guard_s: Optional[float] = None,
+        expect_change: bool = False,
+    ) -> bool:
         key = f"{what}:{normalize_ocr_text(box.text)}"
         guard = self.cfg.retap_guard_s if guard_s is None else guard_s
         now = self.clock()
@@ -161,6 +173,10 @@ class AutoBuyRunner:
             return False
         self._last_tap[key] = self._last_any_tap = self.clock()
         self.taps += 1
+        if expect_change:
+            hint = getattr(self.io, "expect_change", None)
+            if hint is not None:
+                hint()
         if what == "BUAT_PESANAN" and self._place_order_ms is None:
             self._place_order_ms = self._since_start_ms()
         if self._captcha_cleared_at is not None:
@@ -254,6 +270,13 @@ class AutoBuyRunner:
                 continue
             last_read_s = self.clock() - t0
             stage = classify_shopee_screen(boxes)
+            if stage == Stage.CHECKOUT and self._prescan_stage != Stage.CHECKOUT:
+                self.log(
+                    "CHECKOUT_STANDBY",
+                    "Standby di halaman checkout: saat mulai total dibaca dulu; Buat Pesanan hanya "
+                    "ditekan jika total <= batas harga, selain itu produk dimuat ulang.",
+                )
+            self._prescan_stage = stage
             if stage == Stage.CAPTCHA and not captcha_warned:
                 self.io.alert("CAPTCHA muncul sebelum sale dimulai - geser manual di HP/scrcpy.")
                 captcha_warned = True
@@ -272,6 +295,17 @@ class AutoBuyRunner:
         if cfg.start_at is not None:
             start_moment = max(now, cfg.start_at - cfg.early_ms / 1000.0)
 
+        warm_up = getattr(self.io, "warm_up", None)
+        if warm_up is not None and not stop.is_set():
+            t0 = self.clock()
+            try:
+                detail = warm_up()
+                self.log("WARMUP", f"Pemanasan baca layar {1000 * (self.clock() - t0):.0f} ms: {detail}")
+            except Exception as exc:
+                self.log("WARMUP_ERROR", str(exc))
+            if cfg.start_at is None:
+                start_moment = self.clock()
+
         cached_buy = self._wait_and_prescan(stop, start_moment)
         if stop.is_set():
             return self._result(RunStatus.STOPPED, "Dihentikan pengguna sebelum mulai.")
@@ -281,13 +315,16 @@ class AutoBuyRunner:
         self.log("START", "Auto beli dimulai.")
 
         last_refresh = -1e9
-        if cfg.refresh_on_start and cfg.shopee_url:
+        if self._prescan_stage == Stage.CHECKOUT:
+            # Already on checkout: read the total first (no reload).
+            cached_buy = None
+        elif cfg.refresh_on_start and cfg.shopee_url:
             self._safe("buka URL", self.io.open_url, cfg.shopee_url)
             last_refresh = self.clock()
             cached_buy = None
         if cached_buy is not None:
             # Fastest possible first tap: no screen read needed.
-            self._tap(cached_buy, "BELI")
+            self._tap(cached_buy, "BELI", expect_change=True)
 
         last_stage = ""
         stage_entered = self._start_moment
@@ -423,7 +460,7 @@ class AutoBuyRunner:
             if stage == Stage.ERROR_POPUP:
                 box = find_best_box(boxes, cfg.popup_dismiss_labels)
                 if box is not None:
-                    self._tap(box, "TUTUP_POPUP")
+                    self._tap(box, "TUTUP_POPUP", expect_change=True)
                 else:
                     self._safe("BACK", self.io.back)
                     self.log("BACK", "Popup error tanpa tombol - menekan BACK.")
@@ -477,7 +514,7 @@ class AutoBuyRunner:
                 if place_taps >= cfg.max_place_order_taps:
                     self.io.alert("Buat Pesanan sudah ditekan berkali-kali tapi layar tidak berubah - cek HP.")
                     return self._result(RunStatus.ERROR, "Layar checkout tidak berubah setelah menekan Buat Pesanan.")
-                if self._tap(box, "BUAT_PESANAN", guard_s=0.0):
+                if self._tap(box, "BUAT_PESANAN", guard_s=0.0, expect_change=True):
                     place_taps += 1
                     last_place_tap = self.clock()
                     if order_attempted_at is None:
@@ -517,7 +554,7 @@ class AutoBuyRunner:
                         variants_done.add(key)
                 confirm = find_best_box(boxes, cfg.sheet_confirm_labels, min_y_ratio=0.5)
                 if confirm is not None:
-                    self._tap(confirm, "KONFIRMASI_VARIASI")
+                    self._tap(confirm, "KONFIRMASI_VARIASI", expect_change=True)
                 else:
                     self.sleep(0.05)
                 continue
@@ -525,7 +562,7 @@ class AutoBuyRunner:
             if stage == Stage.PRODUCT_PAGE:
                 box = find_best_box(boxes, cfg.buy_labels, min_y_ratio=0.5)
                 if box is not None:
-                    self._tap(box, "BELI")
+                    self._tap(box, "BELI", expect_change=True)
                     continue
 
             if stage == Stage.SOLD_OUT and cfg.stop_on_sold_out:

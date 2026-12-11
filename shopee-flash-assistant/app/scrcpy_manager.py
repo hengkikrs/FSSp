@@ -89,7 +89,9 @@ class ScrcpyManager:
         return _focus_window_with_title(WINDOW_TITLE_PREFIX)
 
 
-def _focus_window_with_title(prefix: str) -> bool:
+def find_window_with_title(prefix: str) -> int:
+    """Handle of the first visible top-level window whose title starts with
+    `prefix` (Windows only), or 0."""
     import ctypes
     from ctypes import wintypes
 
@@ -109,9 +111,16 @@ def _focus_window_with_title(prefix: str) -> bool:
         return True
 
     user32.EnumWindows(_enum, 0)
-    if not found:
+    return found[0] if found else 0
+
+
+def _focus_window_with_title(prefix: str) -> bool:
+    import ctypes
+
+    user32 = ctypes.windll.user32  # type: ignore[attr-defined]
+    hwnd = find_window_with_title(prefix)
+    if not hwnd:
         return False
-    hwnd = found[0]
     SW_RESTORE, VK_MENU, KEYEVENTF_KEYUP = 9, 0x12, 0x0002
     if user32.IsIconic(hwnd):
         user32.ShowWindow(hwnd, SW_RESTORE)

@@ -7,6 +7,10 @@ executable = "adb"
 # ocr = screenshot + Tesseract (disarankan; UI tree aplikasi Shopee lambat/kosong)
 # auto = coba UI tree Android dulu, beralih ke OCR jika gagal/lambat | uiautomator = hanya UI tree
 mode = "ocr"
+# Sumber gambar: auto = salin dari jendela scrcpy (~30 ms, jendela harus terlihat,
+# tidak diminimalkan/tertutup), jika tidak bisa pakai adb screencap (0,5-3 detik)
+# adb = selalu adb screencap
+capture = "auto"
 # Skala gambar untuk Tesseract (0.5 = setengah resolusi, ~2-3x lebih cepat)
 ocr_scale = 0.5
 

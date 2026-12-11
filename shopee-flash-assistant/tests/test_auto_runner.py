@@ -51,6 +51,7 @@ class FakeShopee:
         hang_after_order: bool = False,
         price_live_at: Optional[float] = None,
         payment_popup_reads: int = 0,
+        standby_total: Optional[int] = None,
     ) -> None:
         self.clock = clock
         self.sale_start = sale_start
@@ -76,6 +77,9 @@ class FakeShopee:
         self.price_live_at = price_live_at
         self.payment_popup_reads = payment_popup_reads
         self.popup_left = 0
+        self.standby_total = standby_total
+        self.expect_changes = 0
+        self.warm_ups = 0
         if fast_read_s is not None:
             self.fast_read_s = fast_read_s
             self.read_screen_fast = self._read_fast  # type: ignore[method-assign]
@@ -115,7 +119,10 @@ class FakeShopee:
                 self.screen = "checkout"  # user solved it
             return [box("Geser untuk verifikasi", 100, 1000, 980, 1100)]
         if self.screen == "checkout":
-            total = self.totals[min(self.checkout_visits - 1, len(self.totals) - 1)]
+            if self.checkout_visits == 0 and self.standby_total is not None:
+                total = self.standby_total  # checkout opened by the user before the sale
+            else:
+                total = self.totals[min(self.checkout_visits - 1, len(self.totals) - 1)]
             return [
                 box("Metode Pembayaran", 40, 1500, 600, 1560),
                 box("Total Pembayaran", 300, 2230, 700, 2270),
@@ -177,6 +184,14 @@ class FakeShopee:
     def alert(self, message: str) -> None:
         self.alerts.append(message)
 
+    def expect_change(self) -> None:
+        self.expect_changes += 1
+
+    def warm_up(self) -> str:
+        self.warm_ups += 1
+        self.clock.sleep(2.0)  # e.g. first ADB capture + Tesseract start
+        return "ok"
+
 
 def make(clock: FakeClock, shop: FakeShopee, **cfg: object) -> AutoBuyRunner:
     config = AutoBuyConfig(shopee_url=URL, variant_labels=("Hitam",), **cfg)  # type: ignore[arg-type]
@@ -198,6 +213,38 @@ class AutoRunnerTest(unittest.TestCase):
         self.assertGreaterEqual(shop.taps[0][0], start)
         self.assertLess(shop.taps[0][0] - start, 0.25)
         self.assertEqual(shop.selected, {"hitam"})
+
+    def test_warm_up_runs_before_start_and_taps_hint_screen_change(self) -> None:
+        clock = FakeClock()
+        shop = FakeShopee(clock, clock.time())
+        result = make(clock, shop).run()
+        self.assertEqual(result.status, RunStatus.ORDER_PLACED, result.message)
+        self.assertEqual(shop.warm_ups, 1)
+        # Warm-up time is not counted as bot time.
+        self.assertLess(result.elapsed_s, 4.0)
+        # BELI, KONFIRMASI_VARIASI and BUAT_PESANAN open a new screen.
+        self.assertEqual(shop.expect_changes, 3)
+
+    def test_checkout_standby_orders_at_start_when_price_is_live(self) -> None:
+        clock = FakeClock()
+        start = clock.time() + 20
+        shop = FakeShopee(clock, start, start_screen="checkout", standby_total=12_000)
+        result = make(clock, shop, start_at=start, max_total_price=15_000, refresh_on_start=True).run()
+        self.assertEqual(result.status, RunStatus.ORDER_PLACED, result.message)
+        self.assertEqual(shop.urls_opened, 0)
+        self.assertEqual(shop.orders, 1)
+        self.assertGreaterEqual(shop.taps[0][0], start)
+        self.assertLess(shop.taps[0][0] - start, 1.0)
+
+    def test_checkout_standby_with_old_price_reloads_product(self) -> None:
+        clock = FakeClock()
+        start = clock.time() + 20
+        shop = FakeShopee(clock, start, start_screen="checkout", standby_total=15_140_050)
+        result = make(clock, shop, start_at=start, max_total_price=15_000, refresh_on_start=True).run()
+        self.assertEqual(result.status, RunStatus.ORDER_PLACED, result.message)
+        self.assertEqual(shop.urls_opened, 1)
+        self.assertEqual(shop.orders, 1)
+        self.assertTrue(all(t >= start for t, _ in shop.taps))
 
     def test_captcha_pauses_then_resumes_automatically(self) -> None:
         clock = FakeClock()
@@ -249,7 +296,7 @@ class AutoRunnerTest(unittest.TestCase):
         # Product opened just before 12:00: the sheet still shows the normal
         # price. The bot must reload instead of going to checkout.
         clock = FakeClock()
-        shop = FakeShopee(clock, clock.time(), price_live_at=clock.time() + 3, totals=[80_512])
+        shop = FakeShopee(clock, clock.time(), price_live_at=clock.time() + 6, totals=[80_512])
         result = make(clock, shop, max_total_price=100_000).run()
         self.assertEqual(result.status, RunStatus.ORDER_PLACED, result.message)
         self.assertGreaterEqual(shop.urls_opened, 1)
